@@ -41,25 +41,6 @@ import Testing
     #expect(t.check(id: "b", level: 15, isCharging: false) == 20)
 }
 
-// MARK: - Edge progress
-
-@Test func edgeProgressPriorityAndFractions() {
-    let now = Date(timeIntervalSince1970: 10_000)
-    let meeting = (start: now.addingTimeInterval(-900), end: now.addingTimeInterval(2700))
-    let timer = EdgeProgress.pick(timer: (remaining: 45, total: 60), meeting: meeting, charging: (40, 80), now: now)
-    #expect(timer?.source == .timer)
-    #expect(abs((timer?.fraction ?? 0) - 0.25) < 0.0001)
-    let m = EdgeProgress.pick(timer: nil, meeting: meeting, charging: (40, 80), now: now)
-    #expect(m?.source == .meeting)
-    #expect(abs((m?.fraction ?? 0) - 0.25) < 0.0001)
-    let c = EdgeProgress.pick(timer: (0, 60), meeting: (now.addingTimeInterval(60), now.addingTimeInterval(120)),
-                              charging: (40, 80), now: now)
-    #expect(c?.source == .charging)
-    #expect(abs((c?.fraction ?? 0) - 0.5) < 0.0001)
-    #expect(EdgeProgress.pick(timer: nil, meeting: nil, charging: (80, 80), now: now) == nil)
-    #expect(EdgeProgress.pick(timer: nil, meeting: nil, charging: nil, now: now) == nil)
-}
-
 // MARK: - Screenshots
 
 @Test func screenshotFolderFromDefaults() {

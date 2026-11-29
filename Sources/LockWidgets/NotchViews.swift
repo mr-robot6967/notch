@@ -59,11 +59,6 @@ struct NotchRootView: View {
                                 .animation(.spring(response: 0.3, dampingFraction: 0.82).delay(controller.justCollapsed ? 0.22 : 0.12)),
                             removal: .opacity.animation(.easeIn(duration: 0.1))))
                 }
-                // Progress on the island's edge (timer, meeting, charging), drawn inside the clip so
-                // it hugs the outline and never covers content.
-                EdgeProgressLine(bottomRadius: (model.expanded ? 35 : (isPeek(content) ? 28 : 12)) * controller.scale,
-                                 flare: (model.expanded ? 19 : (isPeek(content) ? 12 : 6)) * controller.scale)
-                    .frame(width: size.width, height: size.height)
             }
             .frame(width: size.width, height: size.height)
             .clipShape(NotchShape(bottomRadius: (model.expanded ? 35 : (isPeek(content) ? 28 : 12)) * controller.scale,

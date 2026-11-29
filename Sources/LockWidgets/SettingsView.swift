@@ -1176,12 +1176,9 @@ private struct NotchSettingsTab: View {
             Section {
                 Toggle("Page dots", isOn: $settings.config.notchPageDots)
                 Toggle("Outline on dark wallpapers", isOn: $settings.config.contrastOutline)
-                Toggle("Progress on the island's edge", isOn: $settings.config.edgeProgress)
                 Toggle("Menu bar icon", isOn: $settings.config.showMenuBarIcon)
             } header: {
                 Text("Look")
-            } footer: {
-                Text("A thin line around the island fills as a timer runs, a meeting goes on, or the Mac charges toward its limit.")
             }
 
             Section {

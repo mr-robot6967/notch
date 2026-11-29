@@ -757,7 +757,6 @@ final class NotchController {
             .sink { [weak self] _ in self?.accessoryBatteriesChanged() }
             .store(in: &cancellables)
         ScreenshotWatcher.shared.start()
-        EdgeProgressModel.shared.start()
 
         volume.onChange = { level, muted in
             // Not from the keys and a status just appeared (e.g. AirPods connecting): don't cover it.

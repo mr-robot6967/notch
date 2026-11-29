@@ -42,39 +42,6 @@ public struct BatteryAlertTracker: Sendable {
     }
 }
 
-// MARK: - Edge progress
-
-/// What the thin progress line on the island's edge is showing.
-public enum EdgeProgressSource: String, Sendable, Equatable {
-    case timer, meeting, charging
-}
-
-public enum EdgeProgress {
-    /// The one source to show, by priority (timer > meeting in progress > charging toward the
-    /// limit), and how far along it is (0...1). Nil when nothing is active.
-    /// - timer: seconds elapsed and the timer's total length.
-    /// - meeting: the current event's start and end.
-    /// - charging: battery level and charge limit, only while actually charging.
-    public static func pick(timer: (remaining: TimeInterval, total: TimeInterval)?,
-                            meeting: (start: Date, end: Date)?,
-                            charging: (level: Int, limit: Int)?,
-                            now: Date) -> (source: EdgeProgressSource, fraction: Double)? {
-        if let timer, timer.total > 0, timer.remaining > 0 {
-            return (.timer, clamp(1 - timer.remaining / timer.total))
-        }
-        if let meeting, meeting.end > meeting.start, meeting.start <= now, now < meeting.end {
-            return (.meeting, clamp(now.timeIntervalSince(meeting.start) / meeting.end.timeIntervalSince(meeting.start)))
-        }
-        if let charging {
-            let limit = min(100, max(1, charging.limit))
-            if charging.level < limit { return (.charging, clamp(Double(charging.level) / Double(limit))) }
-        }
-        return nil
-    }
-
-    static func clamp(_ x: Double) -> Double { min(1, max(0, x.isFinite ? x : 0)) }
-}
-
 // MARK: - Screenshots
 
 public enum ScreenshotFiles {

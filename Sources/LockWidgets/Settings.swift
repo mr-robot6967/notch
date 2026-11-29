@@ -195,8 +195,6 @@ struct Config: Codable, Equatable {
     var chargingSound: String = "default"
     /// Plug-in pop-up animation: "classic", "fill" (battery fills to the level) or "pulse".
     var chargingAnimation: String = "classic"
-    /// Thin progress line on the island's edge (timer > meeting > charging).
-    var edgeProgress: Bool = true
 
     // Integrations
     var mirrorNotifications: Bool = false
