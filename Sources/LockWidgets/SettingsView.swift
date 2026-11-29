@@ -1494,7 +1494,21 @@ private struct FocusPage: View {
         Form {
             Section {
                 Toggle("Show Focus changes", isOn: settings.activity("focus"))
+                if !focus.hasAccess {
+                    LabeledContent("Status") {
+                        Text("Needs Full Disk Access").foregroundStyle(.orange)
+                    }
+                    HStack {
+                        Spacer()
+                        Button("Open System Settings…") { NotificationMirror.openFullDiskAccessSettings() }
+                        Button("Check again") { focus.recheckAccess() }
+                    }
+                }
                 DurationRow(group: "focus", range: 1...6)
+            } footer: {
+                if !focus.hasAccess {
+                    Text("macOS keeps Focus in a protected folder. Turn on Notch in Privacy & Security › Full Disk Access to see Focus changes. Nothing leaves your Mac.")
+                }
             }
             Section {
                 Toggle("Hold notifications in Focus", isOn: $settings.config.respectFocus)
@@ -1502,7 +1516,8 @@ private struct FocusPage: View {
                     Toggle("Also hold song and calendar peeks", isOn: $settings.config.focusHoldsPeeks)
                 }
                 LabeledContent("Right now") {
-                    Text(focus.active ? "\(focus.modeName) is on" : "No Focus").foregroundStyle(focus.active ? .indigo : .secondary)
+                    Text(!focus.hasAccess ? "Unknown" : focus.active ? "\(focus.modeName) is on" : "No Focus")
+                        .foregroundStyle(focus.active && focus.hasAccess ? .indigo : .secondary)
                 }
             } header: {
                 Text("While in Focus")
@@ -1511,6 +1526,7 @@ private struct FocusPage: View {
             }
         }
         .formStyle(.grouped)
+        .onAppear { focus.recheckAccess() }
     }
 }
 

@@ -88,7 +88,9 @@ private final class OnboardingState: ObservableObject {
         if AppSettings.shared.config.mirrorNotifications, !NotificationMirror.shared.hasAccess {
             NotificationMirror.shared.recheckAccess()
         }
-        fullDisk = NotificationMirror.shared.hasAccess
+        // Focus is read from a protected folder too, so it tells (even with notifications off).
+        if !FocusWatcher.shared.hasAccess { FocusWatcher.shared.recheckAccess() }
+        fullDisk = NotificationMirror.shared.hasAccess && FocusWatcher.shared.hasAccess
         location = locationManager.authorizationStatus
         calendar = EKEventStore.authorizationStatus(for: .event)
     }

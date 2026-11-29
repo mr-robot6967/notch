@@ -22,7 +22,7 @@ enum LiveActivity: Equatable {
     case notification(MirroredNotification)
     case event(title: String, minutes: Int, colorHex: String?)
     case lowPower(Bool)
-    case focus(Bool)
+    case focus(Bool, FocusMode)
     case songChange(title: String, artist: String)
 
     /// Key used by Settings › Activities to turn each kind on or off.
@@ -688,7 +688,8 @@ final class NotchController {
             let samples: [LiveActivity] = [.volume(level: 0.62, muted: false), .brightness(level: 0.35),
                                            .charging(level: 80, state: .onHold), .charging(level: 100, state: .charged),
                                            .charging(level: 100, state: .onBattery),
-                                           .lowPower(true), .focus(true)]
+                                           .lowPower(true), .focus(true, FocusWatcher.fallback(for: "com.apple.focus.reduce-interruptions")),
+                                           .focus(false, .doNotDisturb)]
             for (i, sample) in samples.enumerated() {
                 DispatchQueue.main.asyncAfter(deadline: .now() + 2 + Double(i) * 2.5) { NotchModel.shared.flash(sample, seconds: 2.3) }
             }
@@ -959,6 +960,7 @@ final class NotchController {
         let hide = settings.config.notchEnabled && !model.locked && (fullscreen || missionControl)
         guard hide != hiddenForFullscreen || panel.alphaValue != (hide ? 0 : 1) else { return }
         hiddenForFullscreen = hide
+        IslandVisibility.shared.setIslandShown(!hide && panel.isVisible)
         defer { syncDropCatcher() }
         updateFullscreenPolling() // while hidden, keep polling to catch the exit
         if hide {
@@ -1033,11 +1035,13 @@ final class NotchController {
             reposition()
             SkyLight.shared.moveToLockScreen(panel)
             panel.orderFrontRegardless()
+            IslandVisibility.shared.setIslandShown(!hiddenForFullscreen)
             updateFullscreenHiding()
         } else {
             // Don't come back already open (and stuck that way) when the island is turned on again.
             if model.expanded { collapse() }
             panel.orderOut(nil)
+            IslandVisibility.shared.setIslandShown(false)
             syncDropCatcher() // never leave the catcher up once the island is off
         }
     }
@@ -1174,7 +1178,11 @@ final class NotchController {
             // Room for "On Hold 100%" + battery icon on one line (fixed-size, so use `t`, not `k`).
             return CGSize(width: g.width + 2 * (state == .onHold || state == .charged ? 132 : 80) * t, height: g.height)
         case .transient(.lowPower): return CGSize(width: g.width + 2 * 80 * t, height: g.height)
-        case .transient(.focus): return CGSize(width: g.width + 2 * 64 * t, height: g.height)
+        case .transient(.focus(_, let mode)):
+            // Symbol + name on the left, "On"/"Off" on the right; the name is measured (fixed-size
+            // text, so `t`), so long custom Focus names get room instead of wrapping.
+            let side = min(150, max(72, FocusLabel.nameWidth(mode.name) + 40))
+            return CGSize(width: g.width + 2 * side * t, height: g.height)
         case .transient(.lowBattery): return CGSize(width: g.width + 2 * 60 * t, height: g.height)
         case .timer: return CGSize(width: g.width + 2 * 70 * t, height: g.height)
         case .locked: return CGSize(width: g.width + 2 * (g.height * 0.8), height: g.height)

@@ -5,6 +5,43 @@ import CoreAudio
 import Foundation
 import os
 
+/// Whether the island can be seen at all: not hidden for fullscreen / Mission Control / turned off,
+/// and the displays awake. Animations and audio capture pause while it can't.
+@MainActor
+final class IslandVisibility: ObservableObject {
+    static let shared = IslandVisibility()
+
+    @Published private(set) var visible = true
+    private var islandShown = true
+    private var screensAwake = true
+
+    private init() {
+        let center = NSWorkspace.shared.notificationCenter
+        center.addObserver(forName: NSWorkspace.screensDidSleepNotification, object: nil, queue: .main) { _ in
+            MainActor.assumeIsolated { IslandVisibility.shared.setScreensAwake(false) }
+        }
+        center.addObserver(forName: NSWorkspace.screensDidWakeNotification, object: nil, queue: .main) { _ in
+            MainActor.assumeIsolated { IslandVisibility.shared.setScreensAwake(true) }
+        }
+    }
+
+    /// Called by NotchController when the panel is hidden or shown.
+    func setIslandShown(_ shown: Bool) {
+        islandShown = shown
+        update()
+    }
+
+    private func setScreensAwake(_ awake: Bool) {
+        screensAwake = awake
+        update()
+    }
+
+    private func update() {
+        let v = islandShown && screensAwake
+        if v != visible { visible = v }
+    }
+}
+
 /// Live per-band audio levels for the Now Playing waveform.
 ///
 /// Captures the system output mix with a Core Audio process tap (macOS 14.2+) only while it is
@@ -25,13 +62,18 @@ final class AudioLevels: ObservableObject {
         return false
     }
 
-    /// 0…1 per band, smoothed and normalised. All zeros while not live.
-    @Published private(set) var bands: [Float] = Array(repeating: 0, count: AudioLevels.bandCount)
-    /// True while real audio is being analysed (tap running and non-silent).
+    /// 0…1 per band, smoothed and normalised. All zeros while not live. Deliberately NOT published:
+    /// the waveform reads it from its own timeline each frame, so a new value never invalidates any
+    /// SwiftUI view (publishing it at 20–30 Hz re-ran every observer's body).
+    private(set) var bands: [Float] = Array(repeating: 0, count: AudioLevels.bandCount)
+    /// Bumped whenever `bands` changes, so a reader can tell a new update from the previous one.
+    private(set) var bandsGeneration = 0
+    /// True while real audio is being analysed (tap running and non-silent). Changes rarely.
     @Published private(set) var isLive = false
 
     private var settingOn = true
     private var playing = false
+    private var islandVisible = true
     private var visibleWaveforms = 0
     /// Set when starting failed; cleared on the next play or setting change so we don't retry in a loop.
     private var failed = false
@@ -73,6 +115,20 @@ final class AudioLevels: ObservableObject {
             }
             .store(in: &cancellables)
 
+        // Island hidden (fullscreen, Mission Control, turned off) or the displays asleep: the bars
+        // can't be seen, so nothing is captured.
+        IslandVisibility.shared.$visible
+            .removeDuplicates()
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] visible in
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    self.islandVisible = visible
+                    self.reevaluate()
+                }
+            }
+            .store(in: &cancellables)
+
         NotificationCenter.default.addObserver(forName: NSApplication.willTerminateNotification,
                                                object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated { self?.shutdownForQuit() }
@@ -94,7 +150,7 @@ final class AudioLevels: ObservableObject {
     // MARK: State machine
 
     private var wanted: Bool {
-        Self.isSupported && settingOn && playing && visibleWaveforms > 0 && !failed
+        Self.isSupported && settingOn && playing && islandVisible && visibleWaveforms > 0 && !failed
     }
 
     private func reevaluate() {
@@ -148,6 +204,7 @@ final class AudioLevels: ObservableObject {
         if isLive { isLive = false }
         if bands.contains(where: { $0 != 0 }) {
             bands = Array(repeating: 0, count: Self.bandCount)
+            bandsGeneration &+= 1
         }
         guard let e = engine else { return }
         engine = nil
@@ -165,13 +222,16 @@ final class AudioLevels: ObservableObject {
         _ = done.wait(timeout: .now() + 1)
     }
 
-    // MARK: Publishing (≤30 Hz, main thread only reads a snapshot)
+    // MARK: Publishing (20 Hz, main thread only reads a snapshot)
+
+    /// How often the bands are analysed and handed to the views. The bars glide between updates.
+    nonisolated static let updateRate: Double = 20
 
     @available(macOS 14.2, *)
     private func startPolling(_ e: AudioTapEngine) {
         pollTimer?.cancel()
         let timer = DispatchSource.makeTimerSource(queue: .main)
-        timer.schedule(deadline: .now(), repeating: 1.0 / 30, leeway: .milliseconds(5))
+        timer.schedule(deadline: .now(), repeating: 1.0 / Self.updateRate, leeway: .milliseconds(10))
         timer.setEventHandler { [weak self] in
             MainActor.assumeIsolated { self?.poll(e) }
         }
@@ -188,11 +248,16 @@ final class AudioLevels: ObservableObject {
         let live = silentFor < 1.5
         if live != isLive { isLive = live }
         if live {
+            // Only a visible difference counts (1 % of the bar height).
             var changed = false
-            for i in 0..<Self.bandCount where abs(scratch[i] - bands[i]) > 0.002 { changed = true; break }
-            if changed { bands = scratch }
+            for i in 0..<Self.bandCount where abs(scratch[i] - bands[i]) > 0.01 { changed = true; break }
+            if changed {
+                for i in 0..<Self.bandCount { bands[i] = scratch[i] }   // in place, no allocation
+                bandsGeneration &+= 1
+            }
         } else if bands.contains(where: { $0 != 0 }) {
-            bands = Array(repeating: 0, count: Self.bandCount)
+            for i in 0..<Self.bandCount { bands[i] = 0 }
+            bandsGeneration &+= 1
         }
     }
 
@@ -294,6 +359,7 @@ private final class AudioTapEngine: @unchecked Sendable {
             stop(); return false
         }
         aggregateID = newAggregate
+        Self.requestLargeBuffers(aggregateID, sampleRate: format.mSampleRate)
 
         // 4. IOProc on a dedicated serial queue. The block only touches preallocated buffers.
         let analyzer = self.analyzer
@@ -325,6 +391,25 @@ private final class AudioTapEngine: @unchecked Sendable {
             _ = AudioHardwareDestroyProcessTap(tapID)
             tapID = AudioObjectID(kAudioObjectUnknown)
         }
+    }
+
+    /// The aggregate's IO buffer defaults to the output device's (often 512 frames or less), which
+    /// woke the IO thread ~100+ times a second just to look at audio 20 times a second. Ask for about
+    /// one analysis period per buffer instead (2048 frames at 44.1/48 kHz ≈ 21–23 callbacks/s). This
+    /// is our private device's IO size only; playback latency of other apps is unaffected.
+    private static func requestLargeBuffers(_ device: AudioObjectID, sampleRate: Double) {
+        var range = AudioValueRange()
+        var size = UInt32(MemoryLayout<AudioValueRange>.size)
+        var addr = AudioObjectPropertyAddress(mSelector: kAudioDevicePropertyBufferFrameSizeRange,
+                                              mScope: kAudioObjectPropertyScopeGlobal,
+                                              mElement: kAudioObjectPropertyElementMain)
+        var wanted = Double(1 << Int(log2(max(256, sampleRate / AudioLevels.updateRate)).rounded(.down)))
+        if AudioObjectGetPropertyData(device, &addr, 0, nil, &size, &range) == noErr, range.mMaximum > 0 {
+            wanted = min(max(wanted, range.mMinimum), range.mMaximum)
+        }
+        var frames = UInt32(wanted)
+        addr.mSelector = kAudioDevicePropertyBufferFrameSize
+        _ = AudioObjectSetPropertyData(device, &addr, 0, nil, UInt32(MemoryLayout<UInt32>.size), &frames)
     }
 
     private static func ownProcessObject() -> AudioObjectID? {
@@ -422,7 +507,8 @@ private final class BandAnalyzer: @unchecked Sendable {
     /// Called once before the IOProc starts.
     func configure(sampleRate sr: Double) {
         sampleRate = sr
-        hop = max(256, Int(sr / 30))                   // analyse at most ~30×/s
+        // Analyse ~20×/s (a little more often, so one 2048-frame IO buffer is always one analysis).
+        hop = max(256, Int(sr / (AudioLevels.updateRate * 1.2)))
         let dt = Double(hop) / sr
         attack = Float(1 - exp(-dt / 0.06))            // ~60 ms attack
         release = Float(1 - exp(-dt / 0.2))            // ~200 ms release

@@ -158,18 +158,25 @@ struct WaveformBars: View {
     var gap: CGFloat = 1.9
     @StateObject private var energy = WaveEnergy()
     @StateObject private var live = LiveBars()
+    /// Only `isLive` is published (rarely changes); the bands themselves are read per frame.
+    @ObservedObject private var audio = AudioLevels.shared
+    @ObservedObject private var visibility = IslandVisibility.shared
     @EnvironmentObject private var settings: AppSettings
     private var style: String { settings.config.waveformColor }
 
     var body: some View {
         let width = CGFloat(count) * barWidth + CGFloat(count - 1) * gap
-        TimelineView(.animation(minimumInterval: 1.0 / fps, paused: !playing && energy.resting)) { ctx in
+        let liveOn = settings.config.waveformReactsToAudio && audio.isLive
+        // Real audio arrives 20×/s and the bars glide linearly between updates: 30 fps looks the
+        // same as 60 there at half the drawing. Nothing is drawn while the island can't be seen.
+        let rate = liveOn ? min(fps, 30) : fps
+        let paused = !visibility.visible || (!playing && energy.resting)
+        // The one timeline that drives these bars (synthetic and live alike).
+        TimelineView(.animation(minimumInterval: 1.0 / rate, paused: paused)) { ctx in
             let t = ctx.date.timeIntervalSinceReferenceDate
             let level = energy.step(towards: playing ? 1 : 0, at: t)
             // Real audio levels (read each frame, not observed) blended in when capture is live.
-            let audio = AudioLevels.shared
-            let mix = live.step(bands: audio.bands, count: count,
-                                live: settings.config.waveformReactsToAudio && audio.isLive, at: t)
+            let mix = live.step(bands: audio.bands, generation: audio.bandsGeneration, count: count, live: liveOn, at: t)
             let liveValues = live.values
             Canvas { context, size in
                 for i in 0..<count {
@@ -207,31 +214,47 @@ struct WaveformBars: View {
 }
 
 /// Per-frame interpolation of the live audio bands for one waveform: resamples the published
-/// bands (low → high) to the bar count, glides towards them between 30 Hz updates, and cross-fades
-/// between the synthetic animation and the live one.
+/// bands (low → high) to the bar count, moves linearly to each new update over one update period
+/// (20 Hz → 50 ms), and cross-fades between the synthetic animation and the live one.
+/// Allocation-free after the first frame.
 final class LiveBars: ObservableObject {
     private(set) var values: [Double] = []
+    private var from: [Double] = []
+    private var to: [Double] = []
+    private var segmentStart: Double = 0
+    private var generation = -1
     private var mix: Double = 0
     private var last: Double = 0
 
-    func step(bands: [Float], count: Int, live: Bool, at time: Double) -> Double {
+    func step(bands: [Float], generation newGeneration: Int, count: Int, live: Bool, at time: Double) -> Double {
         let dt = last == 0 ? 0 : min(0.1, time - last)
         last = time
-        if values.count != count { values = Array(repeating: 0, count: count) }
-        mix += ((live ? 1 : 0) - mix) * min(1, dt * 8)
-        if mix < 0.001 && !live { mix = 0; return 0 }
-        let k = min(1, dt * 30)                        // ~33 ms glide between updates
-        let n = bands.count
-        for i in 0..<count {
-            var target = 0.0
-            if n > 0 {
-                let p = count > 1 ? Double(i) * Double(n - 1) / Double(count - 1) : 0
-                let i0 = min(n - 1, Int(p)), i1 = min(n - 1, i0 + 1)
-                let f = p - Double(i0)
-                target = Double(bands[i0]) * (1 - f) + Double(bands[i1]) * f
-            }
-            values[i] += (target - values[i]) * k
+        if values.count != count {
+            values = Array(repeating: 0, count: count)
+            from = values
+            to = values
+            generation = -1
         }
+        mix += ((live ? 1 : 0) - mix) * min(1, dt * 8)
+        if mix < 0.001 && !live { mix = 0; generation = -1; return 0 }
+        if newGeneration != generation {
+            generation = newGeneration
+            segmentStart = time
+            let n = bands.count
+            for i in 0..<count {
+                from[i] = values[i]
+                var target = 0.0
+                if n > 0 {
+                    let p = count > 1 ? Double(i) * Double(n - 1) / Double(count - 1) : 0
+                    let i0 = min(n - 1, Int(p)), i1 = min(n - 1, i0 + 1)
+                    let f = p - Double(i0)
+                    target = Double(bands[i0]) * (1 - f) + Double(bands[i1]) * f
+                }
+                to[i] = target
+            }
+        }
+        let progress = min(1, max(0, (time - segmentStart) * AudioLevels.updateRate))
+        for i in 0..<count { values[i] = from[i] + (to[i] - from[i]) * progress }
         return mix
     }
 }
@@ -350,6 +373,38 @@ func formatDuration(_ seconds: TimeInterval) -> String {
 
 // MARK: - Collapsed live activities
 
+/// Shared metrics for the Focus pop-up, so the island's width (NotchController) matches the label.
+enum FocusLabel {
+    static let font = Font.system(size: 12, weight: .semibold)
+    /// Longest name shown in full; longer custom names end in "…".
+    static let maxNameWidth: CGFloat = 108
+
+    /// Width of the name as drawn (capped at `maxNameWidth`).
+    static func nameWidth(_ name: String) -> CGFloat {
+        let w = (name as NSString).size(withAttributes: [.font: NSFont.systemFont(ofSize: 12, weight: .semibold)]).width
+        return min(maxNameWidth, ceil(w) + 1)
+    }
+
+    /// Focus's own tint names ("systemIndigoColor", …) as SwiftUI colours.
+    static func tint(_ name: String) -> Color {
+        switch name {
+        case "systemRedColor": return .red
+        case "systemOrangeColor": return .orange
+        case "systemYellowColor": return .yellow
+        case "systemGreenColor": return .green
+        case "systemMintColor": return .mint
+        case "systemTealColor": return .teal
+        case "systemCyanColor": return .cyan
+        case "systemBlueColor": return .blue
+        case "systemPurpleColor": return .purple
+        case "systemPinkColor": return .pink
+        case "systemBrownColor": return .brown
+        case "systemGrayColor": return .gray
+        default: return .indigo
+        }
+    }
+}
+
 /// A streaming service's mark for the collapsed island: Netflix's red "N", YouTube's red play
 /// button, otherwise the service's SF Symbol in white (a TV for an unknown site).
 private struct WatchingMark: View {
@@ -442,8 +497,16 @@ private struct CompactActivity: View {
             Image(systemName: "calendar").foregroundStyle(colorHex.flatMap(Color.init(hex:)) ?? .red)
         case .transient(.lowPower(let on)):
             Image(systemName: on ? "leaf.fill" : "leaf").foregroundStyle(on ? .yellow : .white)
-        case .transient(.focus(let on)):
-            Image(systemName: on ? "moon.fill" : "moon").foregroundStyle(on ? .indigo : .white)
+        case .transient(.focus(let on, let mode)):
+            // Like the volume pop-up: the Focus's symbol and name here, "On"/"Off" on the right.
+            HStack(spacing: 6) {
+                Image(systemName: mode.symbol)
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(on ? FocusLabel.tint(mode.tint) : .white.opacity(0.55))
+                Text(mode.name).font(FocusLabel.font).lineLimit(1).truncationMode(.tail)
+                    .frame(maxWidth: FocusLabel.maxNameWidth, alignment: .leading)
+                    .fixedSize()
+            }
         case .idleWeather:
             if let w = WidgetStore.shared.weather {
                 Image(systemName: w.symbol).symbolRenderingMode(.multicolor).font(.system(size: height * 0.34))
@@ -512,8 +575,8 @@ private struct CompactActivity: View {
             }
         case .transient(.lowPower(let on)):
             Text(on ? "Low Power" : "Off").foregroundStyle(on ? .yellow : .white.opacity(0.7)).lineLimit(1).fixedSize()
-        case .transient(.focus(let on)):
-            Text(on ? "Focus" : "Off").foregroundStyle(on ? .indigo : .white.opacity(0.7)).lineLimit(1).fixedSize()
+        case .transient(.focus(let on, let mode)):
+            Text(on ? "On" : "Off").foregroundStyle(on ? FocusLabel.tint(mode.tint) : .white.opacity(0.6)).lineLimit(1).fixedSize()
         case .idleWeather:
             if let w = WidgetStore.shared.weather {
                 Text("\(Int(w.temperature.rounded()))°").monospacedDigit().foregroundStyle(.white.opacity(0.85))
