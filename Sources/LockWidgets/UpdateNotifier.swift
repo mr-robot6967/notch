@@ -42,6 +42,27 @@ final class UpdateNotifier: NSObject, UNUserNotificationCenterDelegate, @uncheck
         }
     }
 
+    private static let linkCategory = "notch.link.pairing"
+    private static let linkID = "notch.link.pairing"
+
+    /// Notch Link: a check number is waiting in Settings (the app never steals focus for it).
+    func notifyLinkPairing(peerName: String) {
+        guard let center else { return }
+        center.requestAuthorization(options: [.alert, .sound]) { granted, _ in
+            guard granted else { return }
+            let content = UNMutableNotificationContent()
+            content.title = "Pair with \(peerName)?"
+            content.body = "Compare the number in Notch Settings with the other Mac."
+            content.sound = .default
+            content.categoryIdentifier = Self.linkCategory
+            center.add(UNNotificationRequest(identifier: Self.linkID, content: content, trigger: nil)) { _ in }
+        }
+    }
+
+    func removeLinkPairingNotice() {
+        center?.removeDeliveredNotifications(withIdentifiers: [Self.linkID])
+    }
+
     func userNotificationCenter(_ center: UNUserNotificationCenter, willPresent notification: UNNotification,
                                 withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void) {
         completionHandler([.banner, .sound])
@@ -49,10 +70,12 @@ final class UpdateNotifier: NSObject, UNUserNotificationCenterDelegate, @uncheck
 
     func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse,
                                 withCompletionHandler completionHandler: @escaping () -> Void) {
-        let isUpdate = response.notification.request.content.categoryIdentifier == Self.category
-        if isUpdate, response.actionIdentifier == UNNotificationDefaultActionIdentifier {
+        let category = response.notification.request.content.categoryIdentifier
+        if response.actionIdentifier == UNNotificationDefaultActionIdentifier, category == Self.category || category == Self.linkCategory {
+            // Clicked by the user: opening Settings here is their choice.
+            let page = category == Self.linkCategory ? "link" : "general"
             DispatchQueue.main.async {
-                MainActor.assumeIsolated { AppActions.shared.openSettingsPage("general") }
+                MainActor.assumeIsolated { AppActions.shared.openSettingsPage(page) }
             }
         }
         completionHandler()

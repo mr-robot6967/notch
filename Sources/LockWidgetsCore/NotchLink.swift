@@ -7,7 +7,7 @@ import Foundation
 public enum NotchLink {
     /// Bonjour service type (also listed under NSBonjourServices in Info.plist).
     public static let serviceType = "_notchlink._tcp"
-    public static let protocolVersion = 2
+    public static let protocolVersion = 3
     /// Largest payload of any single frame (control messages and file chunks alike).
     public static let maxPayload = 64 * 1024
     /// Files above this are declined.
@@ -254,14 +254,21 @@ public enum LinkCrypto {
     }
 
     /// The server's commitment to its nonce, sent before it sees the client's nonce:
-    /// SHA256(lp("NL-commit-v1", id_C, id_S, eph_C, eph_S, n_S)).
-    public static func commitment(client: String, server: String, ephC: Data, ephS: Data, nonceS: Data) -> Data {
-        Data(SHA256.hash(data: lengthPrefixed([Data("NL-commit-v1".utf8), Data(client.utf8), Data(server.utf8), ephC, ephS, nonceS])))
+    /// SHA256(lp("NL-commit-v1", id_C, id_S, eph_C, eph_S, n_S, name_C, name_S)). Names are the exact
+    /// strings sent in pairHello / pairReply.
+    public static func commitment(client: String, server: String, ephC: Data, ephS: Data, nonceS: Data,
+                                  nameC: String, nameS: String) -> Data {
+        Data(SHA256.hash(data: lengthPrefixed([Data("NL-commit-v1".utf8), Data(client.utf8), Data(server.utf8), ephC, ephS, nonceS,
+                                               Data(nameC.utf8), Data(nameS.utf8)])))
     }
 
-    /// The pairing transcript hash T = SHA256(lp("NL-sas-v1", id_C, id_S, eph_C, eph_S, n_C, n_S)).
-    public static func transcript(client: String, server: String, ephC: Data, ephS: Data, nonceC: Data, nonceS: Data) -> Data {
-        Data(SHA256.hash(data: lengthPrefixed([Data("NL-sas-v1".utf8), Data(client.utf8), Data(server.utf8), ephC, ephS, nonceC, nonceS])))
+    /// The pairing transcript hash
+    /// T = SHA256(lp("NL-sas-v1", id_C, id_S, eph_C, eph_S, n_C, n_S, name_C, name_S)), so the names
+    /// both users see are covered by the check number too.
+    public static func transcript(client: String, server: String, ephC: Data, ephS: Data, nonceC: Data, nonceS: Data,
+                                  nameC: String, nameS: String) -> Data {
+        Data(SHA256.hash(data: lengthPrefixed([Data("NL-sas-v1".utf8), Data(client.utf8), Data(server.utf8), ephC, ephS, nonceC, nonceS,
+                                               Data(nameC.utf8), Data(nameS.utf8)])))
     }
 
     /// The 6-digit check number both users compare: first 8 bytes of T (big-endian) mod 1 000 000.
@@ -363,7 +370,8 @@ public struct PairingWindow: Equatable, Sendable {
         if limiter.recordFailure(at: now) { close() }
     }
 
-    /// Successful pairing: the code can't be used again.
+    /// Successful pairing: the code can't be used again and the failure count starts over.
+    /// (Failures — mismatch, cancel, timeout — use `close()`, which keeps the count.)
     public mutating func consume() { close(); limiter.reset() }
 
     public mutating func close() { code = nil; expiresAt = nil }

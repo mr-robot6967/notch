@@ -132,7 +132,7 @@ import Testing
     let client = LinkCrypto.newDeviceID(), server = LinkCrypto.newDeviceID()
     let c = Curve25519.KeyAgreement.PrivateKey(), s = Curve25519.KeyAgreement.PrivateKey()
     let t = LinkCrypto.transcript(client: client, server: server, ephC: c.publicKey.rawRepresentation, ephS: s.publicKey.rawRepresentation,
-                                  nonceC: LinkCrypto.nonce(), nonceS: LinkCrypto.nonce())
+                                  nonceC: LinkCrypto.nonce(), nonceS: LinkCrypto.nonce(), nameC: "A", nameS: "B")
     let kc = LinkCrypto.longTermKey(shared: try c.sharedSecretFromKeyAgreement(with: s.publicKey), transcript: t, client: client, server: server)
     let ks = LinkCrypto.longTermKey(shared: try s.sharedSecretFromKeyAgreement(with: c.publicKey), transcript: t, client: client, server: server)
     #expect(kc == ks)
@@ -152,6 +152,8 @@ private enum V {
     static let ephS = Data(repeating: 0x02, count: 32)
     static let nC = Data(repeating: 0x03, count: 32)
     static let nS = Data(repeating: 0x04, count: 32)
+    static let nameC = "Client Mac"
+    static let nameS = "Server Mac"
     /// Independent length-prefix encoding (4-byte big-endian length + bytes).
     static func lp(_ fields: [Data]) -> Data {
         fields.reduce(into: Data()) { out, f in
@@ -163,29 +165,34 @@ private enum V {
 }
 
 @Test func commitmentMatchesSpec() {
-    let c = LinkCrypto.commitment(client: V.client, server: V.server, ephC: V.ephC, ephS: V.ephS, nonceS: V.nS)
-    let expected = Data(SHA256.hash(data: V.lp([Data("NL-commit-v1".utf8), Data(V.client.utf8), Data(V.server.utf8), V.ephC, V.ephS, V.nS])))
+    let c = LinkCrypto.commitment(client: V.client, server: V.server, ephC: V.ephC, ephS: V.ephS, nonceS: V.nS, nameC: V.nameC, nameS: V.nameS)
+    let expected = Data(SHA256.hash(data: V.lp([Data("NL-commit-v1".utf8), Data(V.client.utf8), Data(V.server.utf8), V.ephC, V.ephS, V.nS,
+                                                Data(V.nameC.utf8), Data(V.nameS.utf8)])))
     #expect(c == expected)
     #expect(c.count == 32)
     // Another nonce can't open the same commitment.
-    #expect(c != LinkCrypto.commitment(client: V.client, server: V.server, ephC: V.ephC, ephS: V.ephS, nonceS: V.nC))
+    #expect(c != LinkCrypto.commitment(client: V.client, server: V.server, ephC: V.ephC, ephS: V.ephS, nonceS: V.nC, nameC: V.nameC, nameS: V.nameS))
+    // Names are bound too.
+    #expect(c != LinkCrypto.commitment(client: V.client, server: V.server, ephC: V.ephC, ephS: V.ephS, nonceS: V.nS, nameC: "Evil", nameS: V.nameS))
 }
 
 @Test func transcriptAndSASMatchSpec() {
-    let t = LinkCrypto.transcript(client: V.client, server: V.server, ephC: V.ephC, ephS: V.ephS, nonceC: V.nC, nonceS: V.nS)
-    let expected = Data(SHA256.hash(data: V.lp([Data("NL-sas-v1".utf8), Data(V.client.utf8), Data(V.server.utf8), V.ephC, V.ephS, V.nC, V.nS])))
+    let t = LinkCrypto.transcript(client: V.client, server: V.server, ephC: V.ephC, ephS: V.ephS, nonceC: V.nC, nonceS: V.nS, nameC: V.nameC, nameS: V.nameS)
+    let expected = Data(SHA256.hash(data: V.lp([Data("NL-sas-v1".utf8), Data(V.client.utf8), Data(V.server.utf8), V.ephC, V.ephS, V.nC, V.nS,
+                                                Data(V.nameC.utf8), Data(V.nameS.utf8)])))
     #expect(t == expected)
     let first8 = t.prefix(8).reduce(UInt64(0)) { $0 << 8 | UInt64($1) }
     #expect(LinkCrypto.sas(transcript: t) == String(format: "%06llu", first8 % 1_000_000))
-    #expect(LinkCrypto.sas(transcript: t) == "926209") // computed independently (Python hashlib)
+    #expect(LinkCrypto.sas(transcript: t) == "725096") // computed independently (Python hashlib)
     // Hand-checked: 8 bytes 00…00 01 → "000001"; FF×8 = 18446744073709551615 → "551615".
     #expect(LinkCrypto.sas(transcript: Data([0, 0, 0, 0, 0, 0, 0, 1]) + Data(count: 24)) == "000001")
     #expect(LinkCrypto.sas(transcript: Data(repeating: 0xFF, count: 32)) == "551615")
 }
 
 @Test func sasChangesWhenAnyInputChanges() {
-    func sas(_ c: String = V.client, _ s: String = V.server, _ ec: Data = V.ephC, _ es: Data = V.ephS, _ nc: Data = V.nC, _ ns: Data = V.nS) -> String {
-        LinkCrypto.sas(transcript: LinkCrypto.transcript(client: c, server: s, ephC: ec, ephS: es, nonceC: nc, nonceS: ns))
+    func sas(_ c: String = V.client, _ s: String = V.server, _ ec: Data = V.ephC, _ es: Data = V.ephS, _ nc: Data = V.nC, _ ns: Data = V.nS,
+             _ namc: String = V.nameC, _ nams: String = V.nameS) -> String {
+        LinkCrypto.sas(transcript: LinkCrypto.transcript(client: c, server: s, ephC: ec, ephS: es, nonceC: nc, nonceS: ns, nameC: namc, nameS: nams))
     }
     let base = sas()
     var flipped = V.nC; flipped[31] ^= 1
@@ -193,8 +200,10 @@ private enum V {
         sas(String(repeating: "d", count: 32)), sas(V.client, String(repeating: "6", count: 32)),
         sas(V.client, V.server, Data(repeating: 9, count: 32)), sas(V.client, V.server, V.ephC, Data(repeating: 9, count: 32)),
         sas(V.client, V.server, V.ephC, V.ephS, flipped), sas(V.client, V.server, V.ephC, V.ephS, V.nC, Data(repeating: 9, count: 32)),
-        // Roles swapped.
-        sas(V.server, V.client, V.ephS, V.ephC, V.nS, V.nC),
+        sas(V.client, V.server, V.ephC, V.ephS, V.nC, V.nS, "Client Mac 2"), sas(V.client, V.server, V.ephC, V.ephS, V.nC, V.nS, V.nameC, "Evil Mac"),
+        // Names swapped, roles swapped.
+        sas(V.client, V.server, V.ephC, V.ephS, V.nC, V.nS, V.nameS, V.nameC),
+        sas(V.server, V.client, V.ephS, V.ephC, V.nS, V.nC, V.nameS, V.nameC),
     ]
     for v in variants { #expect(v != base) }
 }
@@ -203,7 +212,7 @@ private enum V {
     let a = try Curve25519.KeyAgreement.PrivateKey(rawRepresentation: Data(repeating: 0x11, count: 32))
     let b = try Curve25519.KeyAgreement.PrivateKey(rawRepresentation: Data(repeating: 0x22, count: 32))
     let shared = try a.sharedSecretFromKeyAgreement(with: b.publicKey)
-    let t = LinkCrypto.transcript(client: V.client, server: V.server, ephC: V.ephC, ephS: V.ephS, nonceC: V.nC, nonceS: V.nS)
+    let t = LinkCrypto.transcript(client: V.client, server: V.server, ephC: V.ephC, ephS: V.ephS, nonceC: V.nC, nonceS: V.nS, nameC: V.nameC, nameS: V.nameS)
     let key = LinkCrypto.longTermKey(shared: shared, transcript: t, client: V.client, server: V.server)
     let raw = shared.withUnsafeBytes { Data($0) }
     let expected = HKDF<SHA256>.deriveKey(inputKeyMaterial: SymmetricKey(data: raw), salt: t,
@@ -211,7 +220,7 @@ private enum V {
                                           outputByteCount: 32)
     #expect(key == expected)
     // A different transcript (e.g. a different nonce) gives a different key.
-    let t2 = LinkCrypto.transcript(client: V.client, server: V.server, ephC: V.ephC, ephS: V.ephS, nonceC: V.nS, nonceS: V.nC)
+    let t2 = LinkCrypto.transcript(client: V.client, server: V.server, ephC: V.ephC, ephS: V.ephS, nonceC: V.nS, nonceS: V.nC, nameC: V.nameC, nameS: V.nameS)
     #expect(LinkCrypto.longTermKey(shared: shared, transcript: t2, client: V.client, server: V.server) != key)
 }
 
@@ -272,6 +281,28 @@ private enum V {
     #expect(!w.isLocked(at: t0.addingTimeInterval(65)))
     let later = w.open(at: t0.addingTimeInterval(66), code: "555555")
     #expect(later == "555555")
+}
+
+@Test func failedPairingKeepsTheFailureCountOnlySuccessResetsIt() {
+    let t0 = Date(timeIntervalSince1970: 1_000_000)
+    // Failure path (mismatch/cancel/timeout): close() keeps the count.
+    var w = PairingWindow()
+    w.open(at: t0, code: "111111")
+    for i in 0..<9 { w.recordFailure(at: t0.addingTimeInterval(Double(i))) }
+    w.close()
+    #expect(w.limiter.failures == 9)
+    let again = w.open(at: t0.addingTimeInterval(10), code: "222222")
+    #expect(again == "222222")
+    w.recordFailure(at: t0.addingTimeInterval(11)) // the 10th: locks
+    #expect(w.activeCode(at: t0.addingTimeInterval(12)) == nil)
+    #expect(w.isLocked(at: t0.addingTimeInterval(12)))
+    // Success path: consume() resets it.
+    var ok = PairingWindow()
+    ok.open(at: t0, code: "333333")
+    for i in 0..<9 { ok.recordFailure(at: t0.addingTimeInterval(Double(i))) }
+    ok.consume()
+    #expect(ok.limiter.failures == 0)
+    #expect(ok.activeCode(at: t0) == nil)
 }
 
 @Test func attemptLimiterResetsAfterLockout() {

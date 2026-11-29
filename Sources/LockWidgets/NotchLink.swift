@@ -26,6 +26,9 @@ final class NotchLinkManager: ObservableObject {
     @Published private(set) var codeExpires: Date?
     /// A check number waiting for the user to compare (pairing isn't stored until they confirm).
     @Published private(set) var sas: LinkSASPrompt?
+    /// Match stays disabled for a moment after the number appears (no stray click or key confirms it)
+    /// and after it's pressed once.
+    @Published private(set) var sasMatchEnabled = false
     @Published private(set) var lockedUntil: Date?
     /// The incoming offer waiting for Accept/Decline.
     @Published private(set) var offer: LinkOfferInfo?
@@ -128,6 +131,10 @@ final class NotchLinkManager: ObservableObject {
     /// The user's answer to the check number. Cancel (or no answer in 60 s) ends the pairing.
     func confirmSAS(match: Bool) {
         guard let sas else { return }
+        if match {
+            guard sasMatchEnabled else { return }
+            sasMatchEnabled = false // one confirm only
+        }
         engine?.confirmSAS(sas.id, match: match)
         if !match { self.sas = nil }
     }
@@ -213,12 +220,22 @@ final class NotchLinkManager: ObservableObject {
 
         case .sas(let prompt):
             sas = prompt
+            sasMatchEnabled = false
             pairingPeer = nil
-            AppActions.shared.openSettingsPage(SettingsPage.link.rawValue)
-            NSApp.activate(ignoringOtherApps: true)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1) {
+                MainActor.assumeIsolated {
+                    let link = NotchLinkManager.shared
+                    if link.sas?.id == prompt.id { link.sasMatchEnabled = true }
+                }
+            }
+            // Never take focus: Settings opens on the prompt next time, and the user is told.
+            SettingsNavigation.shared.page = .link
+            UpdateNotifier.shared.notifyLinkPairing(peerName: prompt.peerName)
+            NSApp.requestUserAttention(.informationalRequest)
 
         case .sasClosed(let id):
-            if sas?.id == id { sas = nil }
+            if sas?.id == id { sas = nil; sasMatchEnabled = false }
+            UpdateNotifier.shared.removeLinkPairingNotice()
 
         case .paired(let peer):
             var peers = settings.config.linkPeers.filter { $0.id != peer.id }
@@ -473,8 +490,10 @@ struct NotchLinkSettingsPage: View {
                 .font(.system(size: 22, weight: .semibold, design: .monospaced))
             Spacer()
             Button("Cancel") { link.confirmSAS(match: false) }
+                .keyboardShortcut(.cancelAction)
+            // No keyboard shortcut: confirming must be a deliberate click.
             Button("Match") { link.confirmSAS(match: true) }
-                .keyboardShortcut(.defaultAction)
+                .disabled(!link.sasMatchEnabled)
         }
     }
 

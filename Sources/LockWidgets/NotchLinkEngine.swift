@@ -17,7 +17,7 @@ import LockWidgetsCore
 //   Names from Bonjour are only ever used to list nearby Macs, never for paired ones.
 // • Every connection is TLS 1.2 ECDHE-PSK (ChaCha20-Poly1305): authenticated by a pre-shared key
 //   and forward secret. (Network.framework doesn't do external PSKs with TLS 1.3.) No other suite
-//   is allowed; if it can't be configured, nothing starts.
+//   is allowed.
 // • Paired peers: the PSK is the long-term key stored in the Keychain, identity = client id. Inside
 //   the tunnel a challenge/response proves which paired peer is talking.
 // • Pairing: the server's user picks which nearby Mac it pairs with and shows a code; the code never
@@ -265,8 +265,16 @@ final class LinkEngine: @unchecked Sendable {
         self.onEvent = onEvent
     }
 
-    /// The only cipher suite allowed. nil (nothing starts) if this OS can't provide it.
-    static let cipherSuite: tls_ciphersuite_t? = tls_ciphersuite_t(rawValue: 0xCCAC) // TLS_ECDHE_PSK_WITH_CHACHA20_POLY1305_SHA256
+    /// The only cipher suite allowed: TLS_ECDHE_PSK_WITH_CHACHA20_POLY1305_SHA256 (0xCCAC).
+    /// `tls_ciphersuite_t` has no named case for the PSK suites, so it's built from the SDK's
+    /// CipherSuite.h constant. The imported C enum accepts any raw value; the initializer is only
+    /// failable in its Swift signature.
+    static let cipherSuite: tls_ciphersuite_t = {
+        guard let suite = tls_ciphersuite_t(rawValue: UInt16(TLS_ECDHE_PSK_WITH_CHACHA20_POLY1305_SHA256)) else {
+            preconditionFailure("tls_ciphersuite_t rejected 0xCCAC")
+        }
+        return suite
+    }()
 
     // MARK: Public (any thread)
 
@@ -274,7 +282,7 @@ final class LinkEngine: @unchecked Sendable {
     func start(deviceID: String, name: String, pairedIDs: [String]) {
         queue.async {
             self.stopLocked()
-            guard LinkValidation.isValidDeviceID(deviceID), Self.cipherSuite != nil else { return }
+            guard LinkValidation.isValidDeviceID(deviceID) else { return }
             self.deviceID = deviceID
             self.name = LinkValidation.cleanName(name) ?? "Mac"
             self.keys = [:]
@@ -388,10 +396,8 @@ final class LinkEngine: @unchecked Sendable {
 
     fileprivate func emit(_ event: LinkEvent) { onEvent(event) }
 
-    /// TLS 1.2 with only ECDHE-PSK-ChaCha20 and the given PSKs. nil when that suite isn't available
-    /// (fail closed rather than fall back to anything else).
-    private func parameters(psks: [(SymmetricKey, String)]) -> NWParameters? {
-        guard let suite = Self.cipherSuite else { return nil }
+    /// TLS 1.2 with only ECDHE-PSK-ChaCha20 and the given PSKs.
+    private func parameters(psks: [(SymmetricKey, String)]) -> NWParameters {
         let tls = NWProtocolTLS.Options()
         let sec = tls.securityProtocolOptions
         for (key, identity) in psks {
@@ -401,7 +407,7 @@ final class LinkEngine: @unchecked Sendable {
         }
         sec_protocol_options_set_min_tls_protocol_version(sec, .TLSv12)
         sec_protocol_options_set_max_tls_protocol_version(sec, .TLSv12)
-        sec_protocol_options_append_tls_ciphersuite(sec, suite)
+        sec_protocol_options_append_tls_ciphersuite(sec, Self.cipherSuite)
         // There are no certificates in this protocol: refuse any that's ever presented.
         sec_protocol_options_set_verify_block(sec, { _, _, complete in complete(false) }, queue)
         let tcp = NWProtocolTCP.Options()
@@ -436,7 +442,7 @@ final class LinkEngine: @unchecked Sendable {
         if let code = pairing.activeCode(at: Date()), let target = pairingTarget {
             psks.append((LinkCrypto.pairingKey(code: code, client: target, server: deviceID), "pair:" + target))
         }
-        guard let params = parameters(psks: psks), let l = try? NWListener(using: params) else { retryLater(); return }
+        guard let l = try? NWListener(using: parameters(psks: psks)) else { retryLater(); return }
         var txt = NWTXTRecord()
         txt["id"] = deviceID
         txt["name"] = name
@@ -559,9 +565,10 @@ final class LinkEngine: @unchecked Sendable {
         publishPairing()
     }
 
-    /// Mismatch, cancel or timeout at the check number: the code is used up and pairing closes.
-    fileprivate func burnPairingCode() {
-        pairing.consume()
+    /// The code is used up and pairing closes. Only a successful pairing resets the failure count;
+    /// a mismatch, cancel, timeout or dropped connection keeps it.
+    fileprivate func burnPairingCode(success: Bool) {
+        if success { pairing.consume() } else { pairing.close() }
         endPairingWindow()
         publishPairing()
     }
@@ -663,16 +670,11 @@ final class LinkEngine: @unchecked Sendable {
             guard let key = keys[peerID] else { failOutbound(action, peerID: peerID, id: id, message: "Not paired"); return }
             psk = (key, deviceID)
         }
-        guard let firstParams = parameters(psks: [psk]) else {
-            failOutbound(action, peerID: peerID, id: id, message: "Not supported on this Mac")
-            return
-        }
         let session = OutboundSession(engine: self, id: id, action: action, peer: target.peer, psk: psk.0)
         outbound[id] = session
         let endpoint = target.endpoint
         session.start { [unowned self] in
-            // Fresh parameters per attempt (the suite was checked above).
-            LinkChannel(NWConnection(to: endpoint, using: self.parameters(psks: [psk]) ?? firstParams), queue: self.queue)
+            LinkChannel(NWConnection(to: endpoint, using: self.parameters(psks: [psk])), queue: self.queue) // fresh per attempt
         }
     }
 
@@ -703,6 +705,8 @@ private struct SASStage {
     let peer: LinkPeer
     let key: SymmetricKey
     let transcript: Data
+    /// Set before our confirm is sent, so a second Match can't send another.
+    var confirmSent = false
     var localConfirmed = false
     var peerConfirmed = false
 }
@@ -714,7 +718,7 @@ private final class InboundSession {
         case start
         case awaitingProof(peer: LinkPeer, nonce: Data, key: SymmetricKey)
         case authed(LinkPeer)
-        case pairAwaitingNonce(peer: LinkPeer, ephC: Data, mine: Curve25519.KeyAgreement.PrivateKey, nonceS: Data)
+        case pairAwaitingNonce(peer: LinkPeer, ephC: Data, mine: Curve25519.KeyAgreement.PrivateKey, nonceS: Data, names: (c: String, s: String))
         case pairSAS(SASStage)
         case offered(LinkPeer, LinkOffer)
         case receiving(LinkPeer, LinkOffer, Receiver)
@@ -822,12 +826,13 @@ private final class InboundSession {
         case (.start, .pairHello):
             handlePairHello(frame.payload)
 
-        case (.pairAwaitingNonce(let peer, let ephC, let mine, let nonceS), .pairNonce):
+        case (.pairAwaitingNonce(let peer, let ephC, let mine, let nonceS, let names), .pairNonce):
             let me = engine.ownID
             let ephS = mine.publicKey.rawRepresentation
             guard let theirs = try? Curve25519.KeyAgreement.PublicKey(rawRepresentation: ephC),
                   let shared = try? mine.sharedSecretFromKeyAgreement(with: theirs) else { return fail() }
-            let t = LinkCrypto.transcript(client: peer.id, server: me, ephC: ephC, ephS: ephS, nonceC: frame.payload, nonceS: nonceS)
+            let t = LinkCrypto.transcript(client: peer.id, server: me, ephC: ephC, ephS: ephS, nonceC: frame.payload, nonceS: nonceS,
+                                          nameC: names.c, nameS: names.s)
             let key = LinkCrypto.longTermKey(shared: shared, transcript: t, client: peer.id, server: me)
             let prompt = LinkSASPrompt(id: UUID(), peerID: peer.id, peerName: peer.name, code: LinkCrypto.sas(transcript: t),
                                        replacing: engine.key(for: peer.id) != nil)
@@ -866,17 +871,22 @@ private final class InboundSession {
         let mine = Curve25519.KeyAgreement.PrivateKey()
         let ephS = mine.publicKey.rawRepresentation
         let nonceS = LinkCrypto.nonce()
-        let commit = LinkCrypto.commitment(client: hello.id, server: me, ephC: hello.eph, ephS: ephS, nonceS: nonceS)
+        // The names exactly as sent (theirs as received) go into the commitment and transcript.
+        let myName = engine.ownName
+        let commit = LinkCrypto.commitment(client: hello.id, server: me, ephC: hello.eph, ephS: ephS, nonceS: nonceS,
+                                           nameC: hello.name, nameS: myName)
         let mac = LinkCrypto.mac(pairingKey, "pair-reply", [Data(hello.id.utf8), Data(me.utf8), hello.eph, ephS, commit])
         let peer = LinkPeer(id: hello.id, name: LinkValidation.cleanName(hello.name) ?? "Mac")
-        state = .pairAwaitingNonce(peer: peer, ephC: hello.eph, mine: mine, nonceS: nonceS)
-        channel.send(.pairReply, json: LinkPairMessage(id: me, name: engine.ownName, eph: ephS, commit: commit, mac: mac))
+        state = .pairAwaitingNonce(peer: peer, ephC: hello.eph, mine: mine, nonceS: nonceS, names: (hello.name, myName))
+        channel.send(.pairReply, json: LinkPairMessage(id: me, name: myName, eph: ephS, commit: commit, mac: mac))
     }
 
     /// The local user's answer to the check number.
     func userConfirmed(_ match: Bool) {
-        guard case .pairSAS(let stage) = state, !stage.localConfirmed else { return }
+        guard case .pairSAS(var stage) = state, !stage.confirmSent else { return }
         guard match else { return channel.close(.cancelled) }
+        stage.confirmSent = true
+        state = .pairSAS(stage)
         channel.send(.pairConfirm, LinkCrypto.mac(stage.key, "pair-confirm-s", [stage.transcript])) { [weak self] in
             guard let self, case .pairSAS(var s) = self.state else { return }
             s.localConfirmed = true
@@ -890,7 +900,7 @@ private final class InboundSession {
         state = .finished
         deadline?.cancel()
         engine.emit(.sasClosed(stage.prompt.id))
-        engine.burnPairingCode() // used: single use
+        engine.burnPairingCode(success: true) // single use
         guard engine.storePairing(stage.peer, key: stage.key) else { return fail() }
         channel.close(.done)
     }
@@ -927,12 +937,12 @@ private final class InboundSession {
         // A failed handshake while a code is shown counts as a wrong attempt from that address.
         if reason == .tls, !channel.wasReady { engine.pairingFailedAttempt(from: address) }
         switch state {
-        case .pairAwaitingNonce(let peer, _, _, _):
-            engine.burnPairingCode()
+        case .pairAwaitingNonce(let peer, _, _, _, _):
+            engine.burnPairingCode(success: false)
             engine.emit(.pairFailed(peerID: peer.id, message: "Pairing cancelled."))
         case .pairSAS(let stage):
             // Mismatch, cancel or timeout on either Mac: the code is used up.
-            engine.burnPairingCode()
+            engine.burnPairingCode(success: false)
             engine.emit(.sasClosed(stage.prompt.id))
             engine.emit(.pairFailed(peerID: stage.peer.id, message: reason == .timeout ? "Not confirmed in time." : "Pairing cancelled."))
         case .offered:
@@ -1041,8 +1051,8 @@ private final class OutboundSession {
         case connecting
         case awaitingChallenge
         case awaitingWelcome(nonce: Data)
-        case pairAwaitingReply(Curve25519.KeyAgreement.PrivateKey)
-        case pairAwaitingReveal(mine: Curve25519.KeyAgreement.PrivateKey, ephS: Data, commit: Data, nonceC: Data, name: String)
+        case pairAwaitingReply(Curve25519.KeyAgreement.PrivateKey, myName: String)
+        case pairAwaitingReveal(mine: Curve25519.KeyAgreement.PrivateKey, ephS: Data, commit: Data, nonceC: Data, names: (c: String, s: String))
         case pairSAS(SASStage)
         case awaitingDecision
         case sending
@@ -1139,8 +1149,9 @@ private final class OutboundSession {
             let eph = Curve25519.KeyAgreement.PrivateKey()
             let pub = eph.publicKey.rawRepresentation
             let mac = LinkCrypto.mac(psk, "pair-hello", [Data(me.utf8), Data(peer.id.utf8), pub])
-            state = .pairAwaitingReply(eph)
-            channel.send(.pairHello, json: LinkPairMessage(id: me, name: engine.ownName, eph: pub, mac: mac))
+            let myName = engine.ownName
+            state = .pairAwaitingReply(eph, myName: myName)
+            channel.send(.pairHello, json: LinkPairMessage(id: me, name: myName, eph: pub, mac: mac))
         case .poke, .file:
             state = .awaitingChallenge
             channel.send(.hello, json: LinkHello(id: me, name: engine.ownName))
@@ -1161,7 +1172,7 @@ private final class OutboundSession {
             }
             authenticated()
 
-        case (.pairAwaitingReply(let mine), .pairReply):
+        case (.pairAwaitingReply(let mine, let myName), .pairReply):
             let ephC = mine.publicKey.rawRepresentation
             guard let reply = LinkValidation.pairMessage(frame.payload, reply: true), reply.id == peer.id, let commit = reply.commit,
                   LinkCrypto.verify(reply.mac, psk, "pair-reply", [Data(me.utf8), Data(peer.id.utf8), ephC, reply.eph, commit]) else {
@@ -1169,19 +1180,21 @@ private final class OutboundSession {
             }
             // Our nonce goes out only now, after the server committed to its own.
             let nonceC = LinkCrypto.nonce()
-            state = .pairAwaitingReveal(mine: mine, ephS: reply.eph, commit: commit, nonceC: nonceC,
-                                        name: LinkValidation.cleanName(reply.name) ?? peer.name)
+            state = .pairAwaitingReveal(mine: mine, ephS: reply.eph, commit: commit, nonceC: nonceC, names: (myName, reply.name))
             channel.send(.pairNonce, nonceC)
 
-        case (.pairAwaitingReveal(let mine, let ephS, let commit, let nonceC, let name), .pairReveal):
+        case (.pairAwaitingReveal(let mine, let ephS, let commit, let nonceC, let names), .pairReveal):
             let ephC = mine.publicKey.rawRepresentation
             let nonceS = frame.payload
-            guard LinkCrypto.commitment(client: me, server: peer.id, ephC: ephC, ephS: ephS, nonceS: nonceS) == commit,
+            let name = LinkValidation.cleanName(names.s) ?? peer.name
+            guard LinkCrypto.commitment(client: me, server: peer.id, ephC: ephC, ephS: ephS, nonceS: nonceS,
+                                        nameC: names.c, nameS: names.s) == commit,
                   let theirs = try? Curve25519.KeyAgreement.PublicKey(rawRepresentation: ephS),
                   let shared = try? mine.sharedSecretFromKeyAgreement(with: theirs) else {
                 return channel.close(.malformed)
             }
-            let t = LinkCrypto.transcript(client: me, server: peer.id, ephC: ephC, ephS: ephS, nonceC: nonceC, nonceS: nonceS)
+            let t = LinkCrypto.transcript(client: me, server: peer.id, ephC: ephC, ephS: ephS, nonceC: nonceC, nonceS: nonceS,
+                                          nameC: names.c, nameS: names.s)
             let key = LinkCrypto.longTermKey(shared: shared, transcript: t, client: me, server: peer.id)
             let prompt = LinkSASPrompt(id: id, peerID: peer.id, peerName: name, code: LinkCrypto.sas(transcript: t),
                                        replacing: engine.key(for: peer.id) != nil)
@@ -1221,8 +1234,10 @@ private final class OutboundSession {
 
     /// The local user's answer to the check number.
     func userConfirmed(_ match: Bool) {
-        guard case .pairSAS(let stage) = state, !stage.localConfirmed, let channel else { return }
+        guard case .pairSAS(var stage) = state, !stage.confirmSent, let channel else { return }
         guard match else { return cancel() }
+        stage.confirmSent = true
+        state = .pairSAS(stage)
         channel.send(.pairConfirm, LinkCrypto.mac(stage.key, "pair-confirm-c", [stage.transcript])) { [weak self] in
             guard let self, case .pairSAS(var s) = self.state else { return }
             s.localConfirmed = true
