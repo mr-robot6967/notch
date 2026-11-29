@@ -186,6 +186,17 @@ struct Config: Codable, Equatable {
     /// Live activities turned off: "charging", "devices", "volume", "unlock", "timer", "nowPlaying".
     var disabledActivities: [String] = []
     var shelfItems: [String] = []
+    /// New screenshots are added to the File Shelf (only while the shelf page is on).
+    var screenshotsToShelf: Bool = true
+    /// Island alert when a Bluetooth accessory drops to 20 % and again at 10 %.
+    var accessoryBatteryAlerts: Bool = true
+    /// Sound for the plug-in pop-up: "off", "default" (leave it to the Mac's own chime) or the
+    /// name of a built-in macOS sound (ChargingSound.choices).
+    var chargingSound: String = "default"
+    /// Plug-in pop-up animation: "classic", "fill" (battery fills to the level) or "pulse".
+    var chargingAnimation: String = "classic"
+    /// Thin progress line on the island's edge (timer > meeting > charging).
+    var edgeProgress: Bool = true
 
     // Integrations
     var mirrorNotifications: Bool = false
@@ -369,6 +380,7 @@ final class AppSettings: ObservableObject {
 
     static let defaultDurations: [String: Double] = [
         "battery": 5, "devices": 5, "focus": 2.5, "hud": 1.5, "songChange": 2, "calendar": 6, "unlock": 2,
+        "screenshot": 2.5,
     ]
 
     /// Duration group for an activity key (charging + low battery share "battery", volume + brightness share "hud").
@@ -376,6 +388,7 @@ final class AppSettings: ObservableObject {
         switch key {
         case "charging", "lowBattery", "lowPower": return "battery"
         case "volume", "brightness": return "hud"
+        case "accessoryBattery": return "devices"
         default: return key
         }
     }

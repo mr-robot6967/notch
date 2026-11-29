@@ -59,6 +59,11 @@ struct NotchRootView: View {
                                 .animation(.spring(response: 0.3, dampingFraction: 0.82).delay(controller.justCollapsed ? 0.22 : 0.12)),
                             removal: .opacity.animation(.easeIn(duration: 0.1))))
                 }
+                // Progress on the island's edge (timer, meeting, charging), drawn inside the clip so
+                // it hugs the outline and never covers content.
+                EdgeProgressLine(bottomRadius: (model.expanded ? 35 : (isPeek(content) ? 28 : 12)) * controller.scale,
+                                 flare: (model.expanded ? 19 : (isPeek(content) ? 12 : 6)) * controller.scale)
+                    .frame(width: size.width, height: size.height)
             }
             .frame(width: size.width, height: size.height)
             .clipShape(NotchShape(bottomRadius: (model.expanded ? 35 : (isPeek(content) ? 28 : 12)) * controller.scale,
@@ -486,6 +491,7 @@ private struct CompactActivity: View {
             UnlockGlyph(size: height * 0.27)
         case .transient(.charging(_, let state)):
             switch state {
+            case .charging where settings.config.chargingAnimation == "pulse": PulsingBolt()
             case .charging: Image(systemName: "bolt.fill").foregroundStyle(.green)
             case .onHold: Image(systemName: "powerplug.fill").foregroundStyle(.orange)
             case .charged: Image(systemName: "checkmark.circle.fill").foregroundStyle(.green)
@@ -493,6 +499,11 @@ private struct CompactActivity: View {
             }
         case .transient(.lowBattery):
             Image(systemName: "battery.25percent").foregroundStyle(.red)
+        case .transient(.accessoryBattery(_, let symbol, let level)):
+            Image(systemName: symbol).font(.system(size: 15, weight: .semibold))
+                .foregroundStyle(level <= 10 ? .red : .white)
+        case .transient(.screenshot(let url)):
+            ScreenshotPeekThumb(url: url)
         case .transient(.event(_, _, let colorHex)):
             Image(systemName: "calendar").foregroundStyle(colorHex.flatMap(Color.init(hex:)) ?? .red)
         case .transient(.lowPower(let on)):
@@ -562,12 +573,24 @@ private struct CompactActivity: View {
                 }
                 Text("\(level)%").monospacedDigit().lineLimit(1)
                     .foregroundStyle(state == .onHold || state == .charged ? .white.opacity(0.7) : .white)
-                Image(systemName: BatteryLook.symbol(for: level, charging: false))
-                    .foregroundStyle(state == .onBattery ? (level < 20 ? .red : .white) : (state == .onHold ? .orange : .green))
+                let tint: Color = state == .onBattery ? (level < 20 ? .red : .white) : (state == .onHold ? .orange : .green)
+                if state != .onBattery, settings.config.chargingAnimation == "fill" {
+                    BatteryFillGlyph(level: level, color: tint)
+                } else {
+                    Image(systemName: BatteryLook.symbol(for: level, charging: false)).foregroundStyle(tint)
+                }
             }
             .fixedSize()
         case .transient(.lowBattery(let level)):
             Text("\(level)%").monospacedDigit().foregroundStyle(.red).lineLimit(1).fixedSize()
+        case .transient(.accessoryBattery(let name, _, let level)):
+            HStack(spacing: 6) {
+                Text(name).lineLimit(1).truncationMode(.tail).font(.system(size: 11, weight: .medium, design: .rounded))
+                    .foregroundStyle(.white.opacity(0.7)).frame(maxWidth: 104, alignment: .trailing)
+                Text("\(level)%").monospacedDigit().foregroundStyle(level <= 10 ? .red : .orange).lineLimit(1).fixedSize()
+            }
+        case .transient(.screenshot):
+            Text("Added to Shelf").foregroundStyle(.white.opacity(0.85)).lineLimit(1).fixedSize()
         case .transient(.event(let title, let minutes, _)):
             HStack(spacing: 4) {
                 Text(title).lineLimit(1).truncationMode(.tail).frame(maxWidth: 70, alignment: .trailing)

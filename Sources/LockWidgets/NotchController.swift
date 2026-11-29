@@ -24,6 +24,10 @@ enum LiveActivity: Equatable {
     case lowPower(Bool)
     case focus(Bool, FocusMode)
     case songChange(title: String, artist: String)
+    /// A new screenshot was put on the File Shelf.
+    case screenshot(URL)
+    /// A Bluetooth accessory's battery reached 20 % or 10 %.
+    case accessoryBattery(name: String, symbol: String, level: Int)
 
     /// Key used by Settings › Activities to turn each kind on or off.
     var settingKey: String {
@@ -40,6 +44,8 @@ enum LiveActivity: Equatable {
         case .lowPower: return "lowPower"
         case .focus: return "focus"
         case .songChange: return "songChange"
+        case .screenshot: return "screenshot"
+        case .accessoryBattery: return "accessoryBattery"
         }
     }
 }
@@ -111,7 +117,7 @@ final class NotchModel: ObservableObject {
     /// must not cut off.
     static func isStatus(_ a: LiveActivity?) -> Bool {
         switch a {
-        case .charging, .lowBattery, .device, .unlocked, .focus, .lowPower, .timerDone: return true
+        case .charging, .lowBattery, .device, .unlocked, .focus, .lowPower, .timerDone, .accessoryBattery: return true
         default: return false
         }
     }
@@ -192,7 +198,7 @@ final class NotchModel: ObservableObject {
     /// readable on the lock screen until its timer runs out.
     func hidePrivateTransient() {
         switch transient {
-        case .notification, .event, .songChange: dismissTransient()
+        case .notification, .event, .songChange, .screenshot: dismissTransient()
         default: break
         }
     }
@@ -211,7 +217,7 @@ final class NotchModel: ObservableObject {
         // Never show message or event text on the lock screen.
         if locked {
             switch activity {
-            case .notification, .event, .songChange: return false
+            case .notification, .event, .songChange, .screenshot: return false
             default: break
             }
         }
@@ -731,6 +737,13 @@ final class NotchController {
             .receive(on: RunLoop.main)
             .sink { [weak self] info in self?.batteryChanged(info) }
             .store(in: &cancellables)
+        // Accessory batteries reaching 20 % / 10 %.
+        store.$peripherals
+            .receive(on: RunLoop.main)
+            .sink { [weak self] _ in self?.accessoryBatteriesChanged() }
+            .store(in: &cancellables)
+        ScreenshotWatcher.shared.start()
+        EdgeProgressModel.shared.start()
 
         volume.onChange = { level, muted in
             // Not from the keys and a status just appeared (e.g. AirPods connecting): don't cover it.
@@ -1065,8 +1078,10 @@ final class NotchController {
                 guard let self else { return }
                 let settled = MacBattery.read() ?? info
                 guard settled.isPluggedIn == plugged else { return }
-                self.model.flash(.charging(level: settled.level, state: settled.chargeState))
+                let shown = self.model.flash(.charging(level: settled.level, state: settled.chargeState))
                 self.lastChargeState = settled.chargeState
+                // Plugging in plays the chosen sound with the pop-up (never on unplugging).
+                if shown, plugged { ChargingSound.play(self.settings.config.chargingSound) }
             }
         } else if info.isPluggedIn, let previous = lastChargeState, previous != info.chargeState,
                   Date().timeIntervalSince(lastStateFlash) > 30 {
@@ -1084,6 +1099,31 @@ final class NotchController {
             if settings.config.lockSounds { SystemSounds.play("Funk") }
         }
         if info.isPluggedIn || info.level > threshold { warnedLowAt = nil }
+    }
+
+    private var accessoryAlerts = BatteryAlertTracker()
+
+    /// One alert per threshold (20 %, 10 %) per device per discharge; never while charging. Runs on
+    /// every peripherals refresh (IOKit each minute, system_profiler every few minutes). When several
+    /// devices are low at once only the lowest is shown now; the others aren't marked, so they show
+    /// on a later refresh instead of being lost.
+    private func accessoryBatteriesChanged() {
+        let devices = store.visiblePeripherals(hidden: settings.config.hiddenDevices)
+        var due: [(device: DeviceBattery, threshold: Int)] = []
+        for device in devices {
+            if let threshold = accessoryAlerts.check(id: device.id, level: device.level, isCharging: device.isCharging) {
+                due.append((device, threshold))
+            }
+        }
+        guard settings.config.accessoryBatteryAlerts, !settingUp,
+              let pick = due.min(by: { $0.device.level < $1.device.level }) else { return }
+        // Don't cut off another status that just appeared (a device connecting, charging…).
+        if model.statusIsFresh(2) { return }
+        let device = pick.device
+        guard model.flash(.accessoryBattery(name: device.displayName, symbol: SFSymbol.symbol(for: device), level: device.level),
+                          seconds: 4) else { return }
+        accessoryAlerts.markAlerted(id: device.id, threshold: pick.threshold)
+        Haptics.play(.levelChange)
     }
 
     /// Names from IOBluetooth, CoreAudio and system_profiler differ in apostrophes (’ vs ') and case.
@@ -1173,6 +1213,10 @@ final class NotchController {
         case .watching: return CGSize(width: g.width + 2 * 37 * t + 4 * k * grow, height: g.height + 1.5 * k * grow)
         case .hud: return CGSize(width: g.width + 2 * (settings.config.hudShowsPercent ? 92 : 66) * t, height: g.height)
         case .device: return CGSize(width: g.width + 2 * 96 * t, height: g.height)
+        // Device symbol on the left; name (truncated) + percentage on the right.
+        case .transient(.accessoryBattery): return CGSize(width: g.width + 2 * 110 * t, height: g.height)
+        // Thumbnail on the left, "Added to Shelf" on the right.
+        case .transient(.screenshot): return CGSize(width: g.width + 2 * 104 * t, height: g.height)
         case .transient(.event): return CGSize(width: g.width + 2 * 110 * t, height: g.height)
         case .transient(.charging(_, let state)):
             // Room for "On Hold 100%" + battery icon on one line (fixed-size, so use `t`, not `k`).

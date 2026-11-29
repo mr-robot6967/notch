@@ -122,7 +122,7 @@ final class WidgetStore: ObservableObject {
             .store(in: &cancellables)
 
         settings.$config
-            .map { $0.widgets.contains { $0.kind == .peripherals && $0.enabled } }
+            .map { $0.widgets.contains { $0.kind == .peripherals && $0.enabled } || $0.accessoryBatteryAlerts }
             .removeDuplicates()
             .dropFirst()
             .sink { _ in DispatchQueue.main.async { WidgetStore.shared.refreshPeripherals() } }
@@ -311,7 +311,9 @@ final class WidgetStore: ObservableObject {
     /// `fullScan` also asks System Information about AirPods & co (spawns a process), so it
     /// runs less often and only when the devices widget is on. IOKit HID is cheap.
     func refreshPeripherals(fullScan: Bool = true) {
-        guard settings.config.widgets.contains(where: { $0.kind == .peripherals && $0.enabled }) else {
+        // Scanned for the Devices widget, and for low-battery alerts even when that widget is off.
+        guard settings.config.widgets.contains(where: { $0.kind == .peripherals && $0.enabled })
+                || settings.config.accessoryBatteryAlerts else {
             if !peripherals.isEmpty && !usingDemoDevices { peripherals = [] }
             return
         }

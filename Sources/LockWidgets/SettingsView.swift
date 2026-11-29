@@ -1130,7 +1130,7 @@ private struct NotchSettingsTab: View {
                 Toggle("Haptic feedback", isOn: $settings.config.notchHaptics)
             }
 
-            Section("Pages") {
+            Section {
                 ForEach(NotchPage.allCases) { page in
                     Toggle(page.title, isOn: Binding(
                         get: { settings.config.notchPages.contains(page.rawValue) },
@@ -1139,6 +1139,15 @@ private struct NotchSettingsTab: View {
                             if on { settings.config.notchPages.append(page.rawValue) }
                         }
                     ))
+                }
+                if settings.config.notchPages.contains(NotchPage.shelf.rawValue) {
+                    Toggle("Add screenshots to the shelf", isOn: $settings.config.screenshotsToShelf)
+                }
+            } header: {
+                Text("Pages")
+            } footer: {
+                if settings.config.notchPages.contains(NotchPage.shelf.rawValue) {
+                    Text("New screenshots appear on the File Shelf. The files stay where macOS saved them. macOS asks once for access to your screenshot folder.")
                 }
             }
 
@@ -1162,9 +1171,12 @@ private struct NotchSettingsTab: View {
             Section {
                 Toggle("Page dots", isOn: $settings.config.notchPageDots)
                 Toggle("Outline on dark wallpapers", isOn: $settings.config.contrastOutline)
+                Toggle("Progress on the island's edge", isOn: $settings.config.edgeProgress)
                 Toggle("Menu bar icon", isOn: $settings.config.showMenuBarIcon)
             } header: {
                 Text("Look")
+            } footer: {
+                Text("A thin line around the island fills as a timer runs, a meeting goes on, or the Mac charges toward its limit.")
             }
 
             Section {
@@ -1467,6 +1479,33 @@ private struct BatteryActivityPage: View {
                 Toggle("Low Power Mode", isOn: $settings.config.lowPowerActivity)
                 DurationRow(group: "battery")
             }
+            Section {
+                Picker("Sound", selection: $settings.config.chargingSound) {
+                    Text("Mac chime only").tag("default")
+                    Divider()
+                    ForEach(ChargingSound.choices, id: \.self) { Text($0).tag($0) }
+                }
+                Picker("Animation", selection: $settings.config.chargingAnimation) {
+                    Text("Classic").tag("classic")
+                    Text("Fill").tag("fill")
+                    Text("Pulse").tag("pulse")
+                }
+                Button("Preview") {
+                    let level = min(99, WidgetStore.shared.mac?.level ?? 80)
+                    let model = NotchModel.shared
+                    // A charging pop-up already up would keep its view (no animation); replay it.
+                    var delay = 0.0
+                    if case .charging = model.transient { model.dismissTransient(); delay = 0.3 }
+                    DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
+                        model.flash(.charging(level: level, state: .charging))
+                        ChargingSound.play(AppSettings.shared.config.chargingSound, preview: true)
+                    }
+                }
+            } header: {
+                Text("Plugging in")
+            } footer: {
+                Text("Default leaves the sound to your Mac's own charging chime.")
+            }
         }
         .formStyle(.grouped)
     }
@@ -1478,9 +1517,10 @@ private struct ConnectivityPage: View {
         Form {
             Section {
                 Toggle("Show connected devices", isOn: settings.activity("devices"))
+                Toggle("Low battery alerts", isOn: $settings.config.accessoryBatteryAlerts)
                 DurationRow(group: "devices")
             } footer: {
-                Text("Shows AirPods and other Bluetooth devices with their battery when they connect.")
+                Text("Shows AirPods and other Bluetooth devices with their battery when they connect, and once when one drops to 20% and 10%.")
             }
         }
         .formStyle(.grouped)
