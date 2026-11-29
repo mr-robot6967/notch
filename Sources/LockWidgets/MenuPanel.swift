@@ -487,6 +487,7 @@ private struct IslandSection: View {
 
 private struct ShelfSection: View {
     @ObservedObject private var shelf = ShelfModel.shared
+    @ObservedObject private var link = NotchLinkManager.shared
 
     var body: some View {
         PanelCard {
@@ -525,6 +526,15 @@ private struct ShelfSection: View {
             PanelRow(symbol: "trash", title: "Clear shelf", tint: .red) { shelf.clear() }
                 .disabled(shelf.items.isEmpty)
                 .opacity(shelf.items.isEmpty ? 0.45 : 1)
+        }
+        // Notch Link: poke a paired Mac that's nearby.
+        if !link.reachable.isEmpty {
+            PanelCard {
+                ForEach(Array(link.reachable.enumerated()), id: \.element.id) { index, peer in
+                    if index > 0 { PanelDivider() }
+                    PanelRow(symbol: "hand.wave", title: "Poke \(peer.name)") { link.poke(peer.id) }
+                }
+            }
         }
     }
 }

@@ -257,6 +257,14 @@ struct Config: Codable, Equatable {
     var hasLaunchedBefore: Bool = false
     var launchAtLoginConfigured: Bool = false
 
+    // Notch Link (off by default). Keys for paired Macs live in the Keychain, not here.
+    var linkEnabled: Bool = false
+    /// Name other Macs see; empty = this Mac's name.
+    var linkName: String = ""
+    /// Random per-install id advertised over Bonjour (created when Notch Link is first turned on).
+    var linkDeviceID: String = ""
+    var linkPeers: [LinkPeerRecord] = []
+
     static var systemUnit: TemperatureUnit {
         Locale.current.measurementSystem == .us ? .fahrenheit : .celsius
     }
@@ -468,6 +476,9 @@ final class AppSettings: ObservableObject {
         fresh.userDisabledLaunchAtLogin = config.userDisabledLaunchAtLogin
         fresh.shelfItems = config.shelfItems
         fresh.spotifyClientID = config.spotifyClientID
+        // Pairings aren't preferences either (their keys stay in the Keychain).
+        fresh.linkDeviceID = config.linkDeviceID
+        fresh.linkPeers = config.linkPeers
         config = fresh
     }
 }

@@ -68,6 +68,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         SpotifyClient.shared.start()
         Extras.shared.start()
         notch = NotchController(settings: settings, store: store)
+        NotchLinkManager.shared.start()
         Updater.shared.start()
         settingsWindow = SettingsWindowController(settings: settings, store: store)
 

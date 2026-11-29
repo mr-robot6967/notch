@@ -42,5 +42,11 @@
     <string>Notch uses your location to show local weather.</string>
     <key>NSLocationWhenInUseUsageDescription</key>
     <string>Notch uses your location to show local weather.</string>
+    <key>NSLocalNetworkUsageDescription</key>
+    <string>Notch Link finds your other Macs on this network so you can send them files. Only Macs you pair can connect.</string>
+    <key>NSBonjourServices</key>
+    <array>
+        <string>_notchlink._tcp</string>
+    </array>
 </dict>
 </plist>

@@ -624,21 +624,27 @@ private struct ExpandedNotch: View {
     let notchWidth: CGFloat
     @EnvironmentObject private var model: NotchModel
     @EnvironmentObject private var settings: AppSettings
+    @ObservedObject private var link = NotchLinkManager.shared
 
     var body: some View {
         let pages = model.availablePages
         HStack(spacing: 0) {
             Group {
-                switch model.page {
-                case .nowPlaying: NowPlayingPage()
-                case .notifications: NotificationsPage()
-                case .calendar: CalendarPage()
-                case .widgets: WidgetsPage()
-                case .shelf: ShelfPage()
-                case .timer: TimerPage()
+                // An incoming Notch Link file takes over the open island until it's answered.
+                if let offer = link.offer {
+                    LinkOfferView(offer: offer)
+                } else {
+                    switch model.page {
+                    case .nowPlaying: NowPlayingPage()
+                    case .notifications: NotificationsPage()
+                    case .calendar: CalendarPage()
+                    case .widgets: WidgetsPage()
+                    case .shelf: ShelfPage()
+                    case .timer: TimerPage()
+                    }
                 }
             }
-            .id(model.page)
+            .id(link.offer == nil ? model.page.rawValue : "offer")
             .transition(.asymmetric(insertion: .opacity.combined(with: .offset(y: 12)), removal: .opacity))
             .frame(maxWidth: .infinity, maxHeight: .infinity)
 
@@ -654,7 +660,7 @@ private struct ExpandedNotch: View {
                 .padding(.leading, 8)
             }
         }
-        .padding(.top, model.page == .nowPlaying ? 18 : notchHeight + 4)
+        .padding(.top, model.page == .nowPlaying && link.offer == nil ? 18 : notchHeight + 4)
         .padding(.horizontal, 18)
         .padding(.bottom, 14)
         .foregroundStyle(.white)
@@ -914,11 +920,28 @@ private struct WidgetsPage: View {
 
 private struct ShelfPage: View {
     @ObservedObject private var shelf = ShelfModel.shared
+    @ObservedObject private var link = NotchLinkManager.shared
     @EnvironmentObject private var model: NotchModel
 
     var body: some View {
+        VStack(spacing: 8) {
+            shelfArea
+            // Notch Link: files on their way, or "Send to" right after a drop.
+            if let transfer = link.transfers.last {
+                LinkTransferBar(transfer: transfer).padding(.horizontal, 4)
+                    .transition(.opacity)
+            } else if !link.candidates.isEmpty, !link.reachable.isEmpty {
+                LinkSendStrip().padding(.horizontal, 4)
+                    .transition(.opacity)
+            }
+        }
+        .animation(.easeInOut(duration: 0.2), value: link.transfers.isEmpty)
+        .animation(.easeInOut(duration: 0.2), value: link.candidates.isEmpty)
+    }
+
+    private var shelfArea: some View {
         let border = RoundedRectangle(cornerRadius: 14, style: .continuous)
-        Group {
+        return Group {
             if shelf.items.isEmpty {
                 VStack(spacing: 6) {
                     Image(systemName: "tray.and.arrow.down.fill").font(.system(size: 22))
@@ -999,6 +1022,7 @@ private struct ShelfItemView: View {
             Button("Open") { NSWorkspace.shared.open(url) }
             Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([url]) }
             Button("AirDrop…") { NSSharingService(named: .sendViaAirDrop)?.perform(withItems: [url]) }
+            LinkSendMenu(url: url)
             Divider()
             Button("Remove from Shelf") { shelf.remove(url) }
             Button("Clear Shelf") { shelf.clear() }

@@ -98,6 +98,19 @@ final class NotchModel: ObservableObject {
         }
     }
 
+    /// A poke from another Mac (Notch Link): a quick side-to-side wobble. Unlike the skip jiggle
+    /// it doesn't depend on that setting.
+    func wobble() {
+        let steps: [CGFloat] = [14, -11, 7, -3, 0]
+        for (i, x) in steps.enumerated() {
+            DispatchQueue.main.asyncAfter(deadline: .now() + Double(i) * 0.09) {
+                let last = i == steps.count - 1
+                withAnimation(last ? .spring(response: 0.4, dampingFraction: 0.5) : .easeInOut(duration: 0.09)) { self.nudge = x }
+            }
+        }
+        Haptics.play(.generic)
+    }
+
     @Published var expanded = false
     @Published var hovering = false
     @Published var locked = false
@@ -375,7 +388,7 @@ final class ShelfModel: ObservableObject {
 
     private func save() { AppSettings.shared.config.shelfItems = items.map(\.path) }
 
-    private func showNotice(_ text: String) {
+    func showNotice(_ text: String) {
         notice = text
         noticeWork?.cancel()
         let work = DispatchWorkItem { MainActor.assumeIsolated { ShelfModel.shared.notice = nil } }
@@ -437,6 +450,7 @@ final class ShelfModel: ObservableObject {
     private func finishDrop(_ urls: [URL]) {
         guard !urls.isEmpty else { return }
         add(urls)
+        NotchLinkManager.shared.offerToSend(urls)
         guard !NotchModel.shared.locked, AppSettings.shared.config.notchExpandMode != .never else { return }
         AppDelegate.shared?.notch?.expand(on: .shelf)
         Haptics.play(.levelChange)
@@ -1308,6 +1322,13 @@ final class NotchController {
     /// Opened from a button (menu panel, Settings): the pointer is elsewhere, so don't collapse it
     /// straight away — keep it open until the pointer has reached the island, or for a few seconds.
     private var pinnedUntil: Date?
+    /// An incoming Notch Link file: open on the shelf (even if that page is off) to ask.
+    func showLinkOffer() {
+        model.forcedPage = .shelf
+        expandPinned(on: .shelf)
+        if !model.expanded { model.forcedPage = nil }
+    }
+
     func expandPinned(on page: NotchPage? = nil) {
         pinnedUntil = Date().addingTimeInterval(4)
         expand(on: page)
@@ -1577,6 +1598,8 @@ final class NotchController {
         } else if !inside {
             hoverWork?.cancel()
             hoverWork = nil
+            // Stay open while a Notch Link offer waits for an answer (it times out after 60 s).
+            if NotchLinkManager.shared.offer != nil && model.expanded { return }
             if let until = pinnedUntil {
                 if Date() < until && model.expanded { return }
                 pinnedUntil = nil

@@ -1,0 +1,509 @@
+import AppKit
+import Combine
+import SwiftUI
+import SystemConfiguration
+import UniformTypeIdentifiers
+import LockWidgetsCore
+
+/// A Mac this one is paired with (its key is in the Keychain; only id and name are saved here).
+struct LinkPeerRecord: Codable, Equatable, Identifiable {
+    var id: String
+    var name: String
+}
+
+/// Notch Link: send files and pokes to paired Macs on the same network. Off by default. The
+/// networking runs in `LinkEngine` on its own queue; this object mirrors its state for the UI.
+@MainActor
+final class NotchLinkManager: ObservableObject {
+    static let shared = NotchLinkManager()
+
+    @Published private(set) var running = false
+    @Published private(set) var nearby: [LinkPeer] = []
+    /// This Mac's pairing code while it's shown.
+    @Published private(set) var code: String?
+    @Published private(set) var codeExpires: Date?
+    @Published private(set) var lockedUntil: Date?
+    /// The incoming offer waiting for Accept/Decline.
+    @Published private(set) var offer: LinkOfferInfo?
+    @Published private(set) var transfers: [LinkTransferInfo] = []
+    /// Last pairing message per peer ("Wrong code…"), cleared on success.
+    @Published private(set) var pairMessages: [String: String] = [:]
+    @Published private(set) var pairingPeer: String?
+    /// Files just dropped on the shelf, offered for sending to a paired Mac for a few seconds.
+    @Published private(set) var candidates: [URL] = []
+    private var candidatesWork: DispatchWorkItem?
+
+    private let settings = AppSettings.shared
+    private var engine: LinkEngine?
+    private var cancellables = Set<AnyCancellable>()
+    private var asleep = false
+
+    static var downloadFolder: URL {
+        let downloads = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first
+            ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Downloads")
+        return downloads.appendingPathComponent("Notch Link", isDirectory: true)
+    }
+
+    /// The Mac's name from Sharing settings (no network lookup).
+    static var computerName: String {
+        (SCDynamicStoreCopyComputerName(nil, nil) as String?) ?? "Mac"
+    }
+
+    var displayName: String {
+        LinkValidation.cleanName(settings.config.linkName) ?? LinkValidation.cleanName(Self.computerName) ?? "Mac"
+    }
+
+    var paired: [LinkPeerRecord] { settings.config.linkPeers }
+    var unpairedNearby: [LinkPeer] { nearby.filter { id in !paired.contains { $0.id == id.id } } }
+    func isNearby(_ id: String) -> Bool { nearby.contains { $0.id == id } }
+    /// Paired Macs that can be reached right now.
+    var reachable: [LinkPeerRecord] { running ? paired.filter { isNearby($0.id) } : [] }
+
+    func start() {
+        guard engine == nil else { return }
+        engine = LinkEngine(downloadDir: Self.downloadFolder) { event in
+            DispatchQueue.main.async { MainActor.assumeIsolated { NotchLinkManager.shared.handle(event) } }
+        }
+        settings.$config.map(\.linkEnabled).removeDuplicates()
+            .receive(on: RunLoop.main)
+            .sink { [weak self] _ in self?.apply() }
+            .store(in: &cancellables)
+        settings.$config.map(\.linkName).removeDuplicates().dropFirst()
+            .debounce(for: .seconds(1), scheduler: RunLoop.main)
+            .sink { [weak self] _ in
+                guard let self else { return }
+                self.engine?.setName(self.displayName)
+            }
+            .store(in: &cancellables)
+        // Nothing listens or advertises while the Mac sleeps.
+        let workspace = NSWorkspace.shared.notificationCenter
+        workspace.publisher(for: NSWorkspace.willSleepNotification)
+            .receive(on: RunLoop.main)
+            .sink { [weak self] _ in self?.asleep = true; self?.apply() }
+            .store(in: &cancellables)
+        workspace.publisher(for: NSWorkspace.didWakeNotification)
+            .delay(for: .seconds(2), scheduler: RunLoop.main)
+            .sink { [weak self] _ in self?.asleep = false; self?.apply() }
+            .store(in: &cancellables)
+    }
+
+    private func apply() {
+        guard let engine else { return }
+        let wanted = settings.config.linkEnabled && !asleep
+        if wanted {
+            if !LinkValidation.isValidDeviceID(settings.config.linkDeviceID) {
+                settings.config.linkDeviceID = LinkCrypto.newDeviceID()
+            }
+            engine.start(deviceID: settings.config.linkDeviceID, name: displayName, pairedIDs: paired.map(\.id))
+        } else if running {
+            engine.stop()
+        }
+        if running != wanted { running = wanted }
+        if !wanted {
+            nearby = []
+            code = nil; codeExpires = nil
+            offer = nil
+            transfers = []
+            pairingPeer = nil
+            clearCandidates()
+        }
+    }
+
+    // MARK: Actions
+
+    func showCode() { engine?.openPairing() }
+    func hideCode() { engine?.closePairing() }
+
+    func pair(with peerID: String, code: String) {
+        let digits = code.filter(\.isNumber)
+        pairMessages[peerID] = nil
+        pairingPeer = peerID
+        engine?.pair(with: peerID, code: digits)
+    }
+
+    func forget(_ peerID: String) {
+        settings.config.linkPeers.removeAll { $0.id == peerID }
+        engine?.forget(peerID)
+        pairMessages[peerID] = nil
+    }
+
+    func poke(_ peerID: String) {
+        guard running else { return }
+        engine?.poke(peerID)
+        Haptics.play(.generic)
+    }
+
+    /// Regular files only (no folders), up to 2 GB.
+    static func canSend(_ url: URL) -> Bool {
+        let values = try? url.resolvingSymlinksInPath().resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey])
+        return values?.isRegularFile == true && Int64(values?.fileSize ?? Int.max) <= NotchLink.maxFileSize
+    }
+
+    func send(_ url: URL, to peerID: String) {
+        guard running, let engine else { return }
+        guard Self.canSend(url) else {
+            ShelfModel.shared.showNotice("Only files up to 2 GB")
+            return
+        }
+        engine.send(file: url, to: peerID)
+    }
+
+    /// Called when files land on the shelf: offer them to paired Macs that are nearby.
+    func offerToSend(_ urls: [URL]) {
+        let files = urls.filter(Self.canSend)
+        guard running, !files.isEmpty, !reachable.isEmpty else { return }
+        candidates = files
+        candidatesWork?.cancel()
+        let work = DispatchWorkItem { MainActor.assumeIsolated { NotchLinkManager.shared.clearCandidates() } }
+        candidatesWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 12, execute: work)
+    }
+
+    func sendCandidates(to peerID: String) {
+        candidates.forEach { send($0, to: peerID) }
+        clearCandidates()
+    }
+
+    func clearCandidates() {
+        candidatesWork?.cancel()
+        candidatesWork = nil
+        if !candidates.isEmpty { candidates = [] }
+    }
+
+    func respond(accept: Bool) {
+        guard let offer else { return }
+        engine?.respond(to: offer.id, accept: accept)
+        self.offer = nil
+    }
+
+    func cancel(_ transfer: LinkTransferInfo) { engine?.cancelTransfer(transfer.id) }
+
+    // MARK: Events
+
+    private func handle(_ event: LinkEvent) {
+        guard running else { return }
+        switch event {
+        case .nearby(let list):
+            nearby = list
+            // Keep saved names in step with what paired Macs call themselves.
+            var peers = settings.config.linkPeers
+            var changed = false
+            for i in peers.indices {
+                if let seen = list.first(where: { $0.id == peers[i].id }), seen.name != peers[i].name {
+                    peers[i].name = seen.name
+                    changed = true
+                }
+            }
+            if changed { settings.config.linkPeers = peers }
+
+        case .pairing(let newCode, let expires, let locked):
+            code = newCode
+            codeExpires = expires
+            lockedUntil = locked
+
+        case .paired(let peer):
+            var peers = settings.config.linkPeers.filter { $0.id != peer.id }
+            peers.append(LinkPeerRecord(id: peer.id, name: peer.name))
+            settings.config.linkPeers = peers
+            pairMessages[peer.id] = nil
+            if pairingPeer == peer.id { pairingPeer = nil }
+            Haptics.play(.levelChange)
+
+        case .pairFailed(let peerID, let message):
+            pairMessages[peerID] = message
+            if pairingPeer == peerID { pairingPeer = nil }
+
+        case .poked:
+            NotchModel.shared.wobble()
+
+        case .pokeSent(let peerID, let ok):
+            if !ok, let name = paired.first(where: { $0.id == peerID })?.name {
+                ShelfModel.shared.showNotice("Couldn't reach \(name)")
+            }
+
+        case .offer(let info):
+            guard offer == nil, !NotchModel.shared.locked else {
+                engine?.respond(to: info.id, accept: false)
+                return
+            }
+            offer = info
+            AppDelegate.shared?.notch?.showLinkOffer()
+
+        case .offerClosed(let id):
+            if offer?.id == id { offer = nil }
+
+        case .transfer(let info):
+            if let i = transfers.firstIndex(where: { $0.id == info.id }) {
+                transfers[i] = info
+            } else {
+                transfers.append(info)
+            }
+
+        case .transferEnded(let id, let direction, let url, let message):
+            let ended = transfers.first { $0.id == id }
+            transfers.removeAll { $0.id == id }
+            if let url {
+                ShelfModel.shared.add([url])
+                ShelfModel.shared.showNotice("Saved to Downloads › Notch Link")
+                Haptics.play(.levelChange)
+            } else if let message {
+                ShelfModel.shared.showNotice(message)
+            } else if direction == .sending, let ended {
+                ShelfModel.shared.showNotice("Sent to \(ended.peerName)")
+            }
+        }
+    }
+}
+
+// MARK: - Island
+
+/// "<Name> wants to send <file> (<size>)" with Decline / Accept.
+struct LinkOfferView: View {
+    let offer: LinkOfferInfo
+    @ObservedObject private var link = NotchLinkManager.shared
+
+    var body: some View {
+        HStack(spacing: 14) {
+            Image(nsImage: NSWorkspace.shared.icon(for: UTType(filenameExtension: (offer.fileName as NSString).pathExtension) ?? .data))
+                .resizable().frame(width: 40, height: 40)
+            VStack(alignment: .leading, spacing: 2) {
+                Text("\(offer.peer.name) wants to send")
+                    .font(.system(size: 12, weight: .medium, design: .rounded))
+                    .foregroundStyle(.white.opacity(0.6))
+                    .lineLimit(1)
+                Text(offer.fileName)
+                    .font(.system(size: 14, weight: .semibold, design: .rounded))
+                    .lineLimit(1).truncationMode(.middle)
+                Text(ByteCountFormatter.string(fromByteCount: offer.size, countStyle: .file))
+                    .font(.system(size: 11, design: .rounded))
+                    .foregroundStyle(.white.opacity(0.5))
+            }
+            Spacer(minLength: 8)
+            Button("Decline") { link.respond(accept: false) }
+                .buttonStyle(LinkPillStyle(prominent: false))
+            Button("Accept") { link.respond(accept: true) }
+                .buttonStyle(LinkPillStyle(prominent: true))
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+}
+
+/// A thin progress line with the file name, shown while a file is on its way.
+struct LinkTransferBar: View {
+    let transfer: LinkTransferInfo
+    @ObservedObject private var link = NotchLinkManager.shared
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 6) {
+                Text(transfer.direction == .sending ? "Sending to \(transfer.peerName)" : "From \(transfer.peerName)")
+                    .foregroundStyle(.white.opacity(0.55))
+                Text(transfer.fileName).lineLimit(1).truncationMode(.middle)
+                Spacer(minLength: 4)
+                Button { link.cancel(transfer) } label: {
+                    Image(systemName: "xmark").font(.system(size: 8, weight: .bold))
+                        .foregroundStyle(.white.opacity(0.6))
+                        .frame(width: 16, height: 16)
+                        .background(Circle().fill(Color.white.opacity(0.12)))
+                }
+                .buttonStyle(.plain)
+                .help("Cancel")
+            }
+            .font(.system(size: 10, weight: .medium, design: .rounded))
+            GeometryReader { geo in
+                Capsule().fill(Color.white.opacity(0.15))
+                    .overlay(alignment: .leading) {
+                        Capsule().fill(Color.white.opacity(0.85))
+                            .frame(width: max(3, geo.size.width * CGFloat(min(1, max(0, transfer.fraction)))))
+                    }
+            }
+            .frame(height: 3)
+            .animation(.easeOut(duration: 0.2), value: transfer.fraction)
+        }
+    }
+}
+
+/// "Send to" chips for paired Macs, shown on the shelf right after files were dropped on it.
+struct LinkSendStrip: View {
+    @ObservedObject private var link = NotchLinkManager.shared
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Text("Send to").font(.system(size: 11, weight: .medium, design: .rounded))
+                .foregroundStyle(.white.opacity(0.55))
+            ForEach(link.reachable) { peer in
+                Button { link.sendCandidates(to: peer.id) } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: "laptopcomputer").font(.system(size: 11, weight: .semibold))
+                        Text(peer.name).font(.system(size: 11, weight: .semibold, design: .rounded)).lineLimit(1)
+                    }
+                    .padding(.horizontal, 10).padding(.vertical, 5)
+                    .background(Capsule().fill(Color.white.opacity(0.14)))
+                    .contentShape(Capsule())
+                }
+                .buttonStyle(.plain)
+                .help("Send to \(peer.name)")
+            }
+            Spacer(minLength: 0)
+            Button { link.clearCandidates() } label: {
+                Image(systemName: "xmark").font(.system(size: 8, weight: .bold))
+                    .foregroundStyle(.white.opacity(0.6))
+                    .frame(width: 16, height: 16)
+                    .background(Circle().fill(Color.white.opacity(0.12)))
+            }
+            .buttonStyle(.plain)
+            .help("Not now")
+        }
+    }
+}
+
+struct LinkPillStyle: ButtonStyle {
+    var prominent: Bool
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .font(.system(size: 12, weight: .semibold, design: .rounded))
+            .foregroundStyle(prominent ? Color.black : Color.white)
+            .padding(.horizontal, 14).padding(.vertical, 7)
+            .background(Capsule().fill(prominent ? Color.white : Color.white.opacity(0.14)))
+            .opacity(configuration.isPressed ? 0.7 : 1)
+            .contentShape(Capsule())
+    }
+}
+
+/// "Send to <Mac>" items for a shelf item's context menu.
+struct LinkSendMenu: View {
+    let url: URL
+    @ObservedObject private var link = NotchLinkManager.shared
+
+    var body: some View {
+        if link.running, !link.paired.isEmpty, NotchLinkManager.canSend(url) {
+            ForEach(link.paired) { peer in
+                Button("Send to \(peer.name)") { link.send(url, to: peer.id) }
+                    .disabled(!link.isNearby(peer.id))
+            }
+        }
+    }
+}
+
+// MARK: - Settings
+
+private final class LinkFormState: ObservableObject {
+    /// The nearby Mac whose code is being typed.
+    @Published var open: String?
+    @Published var codes: [String: String] = [:]
+}
+
+struct NotchLinkSettingsPage: View {
+    @EnvironmentObject private var settings: AppSettings
+    @ObservedObject private var link = NotchLinkManager.shared
+    @StateObject private var form = LinkFormState()
+
+    var body: some View {
+        Form {
+            Section {
+                Toggle("Notch Link", isOn: $settings.config.linkEnabled)
+                TextField("Device name", text: $settings.config.linkName, prompt: Text(NotchLinkManager.computerName))
+            } footer: {
+                Text("Send files and pokes to your other Macs on this network. Only Macs you pair can connect.")
+            }
+            if settings.config.linkEnabled {
+                Section {
+                    LabeledContent("This Mac's code") { codeView }
+                    ForEach(link.unpairedNearby) { peer in pairRow(peer) }
+                    if link.unpairedNearby.isEmpty {
+                        Text("No other Macs nearby").foregroundStyle(.secondary)
+                    }
+                } header: {
+                    Text("Pair a Mac")
+                } footer: {
+                    Text("Show the code on one Mac and enter it on the other. Codes last 2 minutes.")
+                }
+                Section {
+                    if link.paired.isEmpty {
+                        Text("None yet").foregroundStyle(.secondary)
+                    }
+                    ForEach(link.paired) { peer in pairedRow(peer) }
+                } header: {
+                    Text("Paired Macs")
+                } footer: {
+                    Text("Received files go to Downloads › Notch Link.")
+                }
+            }
+        }
+        .formStyle(.grouped)
+    }
+
+    private var codeView: some View {
+        TimelineView(.periodic(from: .now, by: 1)) { ctx in
+            if let code = link.code, let expires = link.codeExpires {
+                HStack(spacing: 10) {
+                    Text(code.prefix(3) + " " + code.suffix(3))
+                        .font(.system(size: 17, weight: .semibold, design: .monospaced))
+                        .textSelection(.enabled)
+                    let left = max(0, Int(expires.timeIntervalSince(ctx.date)))
+                    Text(String(format: "%d:%02d", left / 60, left % 60))
+                        .monospacedDigit().foregroundStyle(.secondary)
+                    Button("Hide") { link.hideCode() }
+                }
+            } else if let until = link.lockedUntil, until > ctx.date {
+                Text("Too many tries. Wait a minute.").foregroundStyle(.secondary)
+            } else {
+                Button("Show Code") { link.showCode() }
+            }
+        }
+    }
+
+    private func pairRow(_ peer: LinkPeer) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack {
+                Label(peer.name, systemImage: "laptopcomputer")
+                Spacer()
+                if link.pairingPeer == peer.id {
+                    ProgressView().controlSize(.small)
+                } else if form.open == peer.id {
+                    TextField("Code", text: Binding(get: { form.codes[peer.id] ?? "" },
+                                                    set: { form.codes[peer.id] = String($0.filter(\.isNumber).prefix(6)) }),
+                              prompt: Text("6-digit code"))
+                        .labelsHidden()
+                        .frame(width: 110)
+                        .monospacedDigit()
+                        .onSubmit { submit(peer) }
+                    Button("Pair") { submit(peer) }
+                        .disabled((form.codes[peer.id] ?? "").count != 6)
+                    Button("Cancel") { form.open = nil; form.codes[peer.id] = nil }
+                } else {
+                    Button("Enter Code…") { form.open = peer.id }
+                }
+            }
+            if let message = link.pairMessages[peer.id] {
+                Text(message).font(.caption).foregroundStyle(.red)
+            }
+        }
+    }
+
+    private func submit(_ peer: LinkPeer) {
+        let code = form.codes[peer.id] ?? ""
+        guard code.count == 6 else { return }
+        link.pair(with: peer.id, code: code)
+        form.codes[peer.id] = nil
+        form.open = nil
+    }
+
+    private func pairedRow(_ peer: LinkPeerRecord) -> some View {
+        HStack {
+            Label {
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(peer.name)
+                    Text(link.isNearby(peer.id) ? "Nearby" : "Not nearby")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+            } icon: {
+                Image(systemName: "laptopcomputer")
+            }
+            Spacer()
+            Button("Poke") { link.poke(peer.id) }
+                .disabled(!link.isNearby(peer.id))
+            Button("Forget", role: .destructive) { link.forget(peer.id) }
+        }
+    }
+}

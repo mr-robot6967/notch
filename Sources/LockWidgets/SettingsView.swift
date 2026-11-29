@@ -6,7 +6,7 @@ import LockWidgetsCore
 
 /// System-Settings-style window: sidebar on the left, one tidy grouped form per page.
 enum SettingsPage: String, CaseIterable, Identifiable {
-    case general, battery, connectivity, focus, display, sound, timing, nowPlaying, calendar, notch, lockScreen, widgets, placement, appearance, weather, batteries, integrations
+    case general, battery, connectivity, focus, display, sound, timing, nowPlaying, calendar, notch, lockScreen, widgets, placement, appearance, weather, batteries, integrations, link
     var id: String { rawValue }
 
     var title: String {
@@ -28,6 +28,7 @@ enum SettingsPage: String, CaseIterable, Identifiable {
         case .weather: return "Weather"
         case .batteries: return "Batteries"
         case .integrations: return "Integrations"
+        case .link: return "Notch Link"
         }
     }
 
@@ -50,6 +51,7 @@ enum SettingsPage: String, CaseIterable, Identifiable {
         case .weather: return "cloud.sun.fill"
         case .batteries: return "battery.75percent"
         case .integrations: return "puzzlepiece.extension.fill"
+        case .link: return "laptopcomputer.and.arrow.down"
         }
     }
 
@@ -72,6 +74,7 @@ enum SettingsPage: String, CaseIterable, Identifiable {
         case .weather: return .cyan
         case .batteries: return .green
         case .integrations: return .purple
+        case .link: return .blue
         }
     }
 
@@ -94,6 +97,7 @@ enum SettingsPage: String, CaseIterable, Identifiable {
         case .weather: return "Weather and air quality."
         case .batteries: return "Mac and device batteries."
         case .integrations: return "Notifications and Spotify."
+        case .link: return "Files and pokes between your Macs."
         }
     }
 
@@ -103,7 +107,7 @@ enum SettingsPage: String, CaseIterable, Identifiable {
         ("Live Activities", [.nowPlaying, .calendar, .notch]),
         ("Lock Screen", [.lockScreen, .widgets, .placement, .appearance]),
         ("Live Data", [.weather, .batteries]),
-        ("Connected", [.integrations]),
+        ("Connected", [.integrations, .link]),
     ]
 }
 
@@ -131,7 +135,7 @@ struct SettingsSection: Identifiable {
               pages: [(.battery, "Battery"), (.connectivity, "Devices"), (.focus, "Focus"), (.sound, "Sound"),
                       (.display, "Display"), (.calendar, "Calendar"), (.timing, "Timing")]),
         .init(title: "Notifications & Apps", symbol: "app.badge.fill", color: .red, subtitle: "Notifications, replies and Spotify.",
-              pages: [(.integrations, "Notifications & Apps")]),
+              pages: [(.integrations, "Notifications & Apps"), (.link, "Notch Link")]),
         .init(title: "Lock Screen", symbol: "lock.fill", color: .indigo, subtitle: "Widgets and player on the lock screen.",
               pages: [(.lockScreen, "Lock Screen"), (.placement, "Layout")]),
         .init(title: "Widgets", symbol: "square.grid.2x2.fill", color: .blue, subtitle: "Choose widgets and their look.",
@@ -203,6 +207,7 @@ struct SettingsView: View {
                 case .weather: WeatherTab()
                 case .batteries: BatteriesTab()
                 case .integrations: IntegrationsTab()
+                case .link: NotchLinkSettingsPage()
                 }
                 }
             }
