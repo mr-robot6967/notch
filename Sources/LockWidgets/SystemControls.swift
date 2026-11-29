@@ -506,7 +506,7 @@ final class MediaKeyTap {
                     if v <= 0 || v >= 1 {
                         NotchModel.shared.flash(.volume(level: v, muted: AudioDevices.isMuted()), seconds: 1.6)
                         if AppSettings.shared.config.notchHaptics {
-                            NSHapticFeedbackManager.defaultPerformer.perform(.levelChange, performanceTime: .now)
+                            Haptics.play(.levelChange)
                         }
                     }
                 case 7:

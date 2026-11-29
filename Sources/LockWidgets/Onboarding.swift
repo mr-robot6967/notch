@@ -153,7 +153,7 @@ private struct OnboardingView: View {
         func after(_ t: Double, _ work: @escaping () -> Void) { DispatchQueue.main.asyncAfter(deadline: .now() + t, execute: work) }
         after(0.2) {
             withAnimation(.spring(response: 0.32, dampingFraction: 0.7)) { state.phase = 1 }
-            NSHapticFeedbackManager.defaultPerformer.perform(.levelChange, performanceTime: .now)
+            Haptics.play(.levelChange)
         }
         after(0.42) {
             withAnimation(.easeIn(duration: 0.12)) { state.rim = 1 }
@@ -165,7 +165,7 @@ private struct OnboardingView: View {
         }
         after(1.15) {
             withAnimation(.spring(response: 0.5, dampingFraction: 0.85)) { state.contentVisible = true }
-            NSHapticFeedbackManager.defaultPerformer.perform(.generic, performanceTime: .now)
+            Haptics.play(.generic)
         }
         after(1.45) { runGreeting() }
     }

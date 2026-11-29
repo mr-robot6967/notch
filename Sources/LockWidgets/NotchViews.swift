@@ -709,7 +709,7 @@ private struct NowPlayingPage: View {
         let config = NSWorkspace.OpenConfiguration()
         config.activates = true
         NSWorkspace.shared.openApplication(at: url, configuration: config)
-        if settings.config.notchHaptics { NSHapticFeedbackManager.defaultPerformer.perform(.generic, performanceTime: .now) }
+        Haptics.play(.generic)
         AppDelegate.shared?.notch?.collapse()
     }
 
@@ -1122,7 +1122,7 @@ private struct MediaButton: View {
 
     var body: some View {
         Button {
-            if haptics { NSHapticFeedbackManager.defaultPerformer.perform(.generic, performanceTime: .now) }
+            if haptics { Haptics.play(.generic) }
             taps.count += 1
             let direction: CGFloat = symbol.contains("forward") ? 1 : (symbol.contains("backward") ? -1 : 0)
             if direction != 0 {

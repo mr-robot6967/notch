@@ -76,6 +76,9 @@ final class MenuPanelController: NSObject {
     private var anchorTop: CGFloat = 0
     private var anchorX: CGFloat = 0
     private var height: CGFloat = 420
+    /// The content's real height, as last measured by the view (the root view itself is flexible,
+    /// so sizeThatFits would report the whole proposed height and leave a tall empty panel).
+    private var measured: CGFloat = 0
 
     var isShown: Bool { panel.isVisible }
 
@@ -137,8 +140,14 @@ final class MenuPanelController: NSObject {
         anchorTop = rect.minY - 6
         anchorX = min(max(rect.midX - Self.width / 2, visible.minX + 8), visible.maxX - Self.width - 8)
 
-        let fitted = host.sizeThatFits(in: NSSize(width: Self.width, height: 10_000)).height
-        if fitted > 1 { height = ceil(fitted) }
+        if measured > 1 {
+            height = measured
+        } else {
+            let fitted = host.sizeThatFits(in: NSSize(width: Self.width, height: 600)).height
+            if fitted > 1 { height = ceil(min(fitted, 600)) }
+        }
+        // Never taller than the screen below the menu bar.
+        height = min(height, max(200, anchorTop - visible.minY - 8))
         applyFrame()
 
         panel.alphaValue = 0
@@ -169,7 +178,9 @@ final class MenuPanelController: NSObject {
 
     fileprivate func contentSizeChanged(_ size: CGSize) {
         let h = ceil(size.height)
-        guard h > 1, abs(h - height) > 0.5 else { return }
+        guard h > 1 else { return }
+        measured = h
+        guard abs(h - height) > 0.5 else { return }
         height = h
         if panel.isVisible { applyFrame() }
     }
@@ -393,7 +404,7 @@ private struct NowPlayingSection: View {
             PanelCard {
                 PanelRow(symbol: "capsule", title: "Show in Island", chevron: true) {
                     MenuPanelModel.shared.dismiss()
-                    AppDelegate.shared?.notch?.expand(on: .nowPlaying)
+                    AppDelegate.shared?.notch?.expandPinned(on: .nowPlaying)
                 }
             }
         } else {
@@ -460,12 +471,14 @@ private struct IslandSection: View {
                            isOn: $settings.config.notchHideInFullscreen)
             PanelDivider()
             PanelToggleRow(symbol: "hand.draw", title: "Swipe to skip tracks", isOn: $settings.config.swipeToSkip)
+            PanelDivider()
+            PanelToggleRow(symbol: "hand.tap", title: "Haptic feedback", isOn: $settings.config.notchHaptics)
         }
         if settings.config.notchEnabled && settings.config.notchExpandMode != .never {
             PanelCard {
                 PanelRow(symbol: "rectangle.expand.vertical", title: "Open island", chevron: true) {
                     MenuPanelModel.shared.dismiss()
-                    AppDelegate.shared?.notch?.expand()
+                    AppDelegate.shared?.notch?.expandPinned()
                 }
             }
         }
@@ -505,7 +518,7 @@ private struct ShelfSection: View {
             if AppSettings.shared.config.notchEnabled {
                 PanelRow(symbol: "rectangle.expand.vertical", title: "Open shelf", chevron: true) {
                     MenuPanelModel.shared.dismiss()
-                    AppDelegate.shared?.notch?.expand(on: .shelf)
+                    AppDelegate.shared?.notch?.expandPinned(on: .shelf)
                 }
                 PanelDivider()
             }

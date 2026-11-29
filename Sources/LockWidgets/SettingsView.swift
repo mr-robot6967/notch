@@ -982,6 +982,13 @@ private struct GeneralTab: View {
                 }
             }
             UpdatesSection()
+            Section {
+                Toggle("Haptic feedback", isOn: $settings.config.notchHaptics)
+            } header: {
+                Text("Feedback")
+            } footer: {
+                Text("Gentle trackpad taps when the island opens, you skip a track, like a song or change volume. Needs a Force Touch trackpad.")
+            }
             Section("Startup") {
                 Toggle("Launch at login", isOn: Binding(
                     get: { login.enabled },

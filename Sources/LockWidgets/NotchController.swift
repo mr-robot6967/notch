@@ -177,7 +177,7 @@ final class NotchModel: ObservableObject {
         guard let index = pages.firstIndex(of: page) else { choosePage(pages[0]); return }
         let next = (index + (forward ? 1 : -1) + pages.count) % pages.count
         withAnimation(IslandMotion.page) { choosePage(pages[next]) }
-        NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .now)
+        Haptics.play(.alignment)
     }
 
     /// Shows a live activity for a few seconds (if that kind is enabled in Settings).
@@ -433,7 +433,7 @@ final class ShelfModel: ObservableObject {
         add(urls)
         guard !NotchModel.shared.locked, AppSettings.shared.config.notchExpandMode != .never else { return }
         AppDelegate.shared?.notch?.expand(on: .shelf)
-        NSHapticFeedbackManager.defaultPerformer.perform(.levelChange, performanceTime: .now)
+        Haptics.play(.levelChange)
     }
 
     /// Turns one dragged item into a file URL: files/folders as they are; images, links, text and
@@ -737,7 +737,7 @@ final class NotchController {
             if Date().timeIntervalSince(MediaKeyTap.lastVolumeKeyAt) > 0.6, NotchModel.shared.statusIsFresh(3) { return }
             NotchModel.shared.flash(.volume(level: level, muted: muted), seconds: 1.6)
             if AppSettings.shared.config.notchHaptics && (level <= 0.001 || level >= 0.999 || muted) {
-                NSHapticFeedbackManager.defaultPerformer.perform(.levelChange, performanceTime: .now)
+                Haptics.play(.levelChange)
             }
         }
         volume.start()
@@ -1253,6 +1253,14 @@ final class NotchController {
     /// During first-time setup the island stays closed: the welcome window is in charge.
     var settingUp: Bool { !settings.config.onboardingDone || OnboardingController.shared.isShowing }
 
+    /// Opened from a button (menu panel, Settings): the pointer is elsewhere, so don't collapse it
+    /// straight away — keep it open until the pointer has reached the island, or for a few seconds.
+    private var pinnedUntil: Date?
+    func expandPinned(on page: NotchPage? = nil) {
+        pinnedUntil = Date().addingTimeInterval(4)
+        expand(on: page)
+    }
+
     func expand(on page: NotchPage? = nil) {
         guard !settingUp else { return }
         // Hidden over a fullscreen app the panel is transparent and ignores the mouse, so an island
@@ -1267,7 +1275,7 @@ final class NotchController {
         if !model.availablePages.contains(model.page) { model.showPageAutomatically(model.availablePages[0]) }
         withAnimation(IslandMotion.open) { model.expanded = true }
         if YTMusicBridge.browser(for: MediaController.shared.info?.bundleIdentifier) != nil { YTMusicBridge.shared.refresh() }
-        if settings.config.notchHaptics { NSHapticFeedbackManager.defaultPerformer.perform(.levelChange, performanceTime: .now) }
+        Haptics.play(.levelChange)
     }
 
     private(set) var justCollapsed = false
@@ -1495,6 +1503,7 @@ final class NotchController {
         }
 
 
+        if inside { pinnedUntil = nil }
         if inside && !model.expanded {
             collapseWork?.cancel()
             collapseWork = nil
@@ -1516,6 +1525,10 @@ final class NotchController {
         } else if !inside {
             hoverWork?.cancel()
             hoverWork = nil
+            if let until = pinnedUntil {
+                if Date() < until && model.expanded { return }
+                pinnedUntil = nil
+            }
             // A file drag that opened the shelf ahead of the notch is still on its way to it: don't
             // close the island under it (it used to collapse 0.35 s later, back to the top edge).
             let dragHeld = dragging && DropCatcher.shared.dragActive && inDragOpenZone(mouse)

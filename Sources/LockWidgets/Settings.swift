@@ -529,3 +529,12 @@ enum SystemSounds {
         sound?.play()
     }
 }
+
+/// Trackpad haptics, only when "Haptic feedback" is on (on by default).
+@MainActor
+enum Haptics {
+    static func play(_ pattern: NSHapticFeedbackManager.FeedbackPattern = .generic) {
+        guard AppSettings.shared.config.notchHaptics else { return }
+        NSHapticFeedbackManager.defaultPerformer.perform(pattern, performanceTime: .now)
+    }
+}

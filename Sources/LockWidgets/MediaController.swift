@@ -377,7 +377,7 @@ final class MediaController: ObservableObject {
         } else if usingHelper {
             send("like")
         }
-        NSHapticFeedbackManager.defaultPerformer.perform(.levelChange, performanceTime: .now)
+        Haptics.play(.levelChange)
     }
 
     func seek(to seconds: Double) {
