@@ -75,16 +75,23 @@ import Testing
     let id = LinkCrypto.newDeviceID()
     let hello = try JSONEncoder().encode(LinkHello(id: id, name: "Mac"))
     #expect(LinkValidation.hello(hello)?.id == id)
-    #expect(LinkValidation.hello(Data("{\"v\":2,\"id\":\"\(id)\",\"name\":\"Mac\"}".utf8)) == nil)
+    #expect(LinkValidation.hello(Data("{\"v\":1,\"id\":\"\(id)\",\"name\":\"Mac\"}".utf8)) == nil)
     #expect(LinkValidation.hello(Data("not json".utf8)) == nil)
     #expect(LinkValidation.offer(try JSONEncoder().encode(LinkOffer(name: "a.txt", size: 10)))?.size == 10)
     #expect(LinkValidation.offer(try JSONEncoder().encode(LinkOffer(name: "a.txt", size: -1))) == nil)
     #expect(LinkValidation.offer(try JSONEncoder().encode(LinkOffer(name: "a.txt", size: NotchLink.maxFileSize + 1))) == nil)
     #expect(LinkValidation.offer(try JSONEncoder().encode(LinkOffer(name: "", size: 1))) == nil)
     let pair = LinkPairMessage(id: id, name: "Mac", eph: Data(count: 32), mac: Data(count: 32))
-    #expect(LinkValidation.pairMessage(try JSONEncoder().encode(pair)) != nil)
+    #expect(LinkValidation.pairMessage(try JSONEncoder().encode(pair), reply: false) != nil)
+    // A hello must not carry a commitment; a reply must.
+    #expect(LinkValidation.pairMessage(try JSONEncoder().encode(pair), reply: true) == nil)
+    let reply = LinkPairMessage(id: id, name: "Mac", eph: Data(count: 32), commit: Data(count: 32), mac: Data(count: 32))
+    #expect(LinkValidation.pairMessage(try JSONEncoder().encode(reply), reply: true) != nil)
+    #expect(LinkValidation.pairMessage(try JSONEncoder().encode(reply), reply: false) == nil)
+    let shortCommit = LinkPairMessage(id: id, name: "Mac", eph: Data(count: 32), commit: Data(count: 31), mac: Data(count: 32))
+    #expect(LinkValidation.pairMessage(try JSONEncoder().encode(shortCommit), reply: true) == nil)
     let shortKey = LinkPairMessage(id: id, name: "Mac", eph: Data(count: 31), mac: Data(count: 32))
-    #expect(LinkValidation.pairMessage(try JSONEncoder().encode(shortKey)) == nil)
+    #expect(LinkValidation.pairMessage(try JSONEncoder().encode(shortKey), reply: false) == nil)
 }
 
 @Test func linkAcceptsOnlyLocalAddresses() {
@@ -123,16 +130,89 @@ import Testing
 
 @Test func linkBothSidesDeriveTheSameLongTermKey() throws {
     let client = LinkCrypto.newDeviceID(), server = LinkCrypto.newDeviceID()
-    let psk = LinkCrypto.pairingKey(code: "424242", client: client, server: server)
     let c = Curve25519.KeyAgreement.PrivateKey(), s = Curve25519.KeyAgreement.PrivateKey()
-    let kc = LinkCrypto.longTermKey(shared: try c.sharedSecretFromKeyAgreement(with: s.publicKey), pairingKey: psk, client: client, server: server)
-    let ks = LinkCrypto.longTermKey(shared: try s.sharedSecretFromKeyAgreement(with: c.publicKey), pairingKey: psk, client: client, server: server)
+    let t = LinkCrypto.transcript(client: client, server: server, ephC: c.publicKey.rawRepresentation, ephS: s.publicKey.rawRepresentation,
+                                  nonceC: LinkCrypto.nonce(), nonceS: LinkCrypto.nonce())
+    let kc = LinkCrypto.longTermKey(shared: try c.sharedSecretFromKeyAgreement(with: s.publicKey), transcript: t, client: client, server: server)
+    let ks = LinkCrypto.longTermKey(shared: try s.sharedSecretFromKeyAgreement(with: c.publicKey), transcript: t, client: client, server: server)
     #expect(kc == ks)
-    #expect(kc != psk)
     // A man in the middle with a different exchange ends up with a different key.
     let m = Curve25519.KeyAgreement.PrivateKey()
-    let km = LinkCrypto.longTermKey(shared: try c.sharedSecretFromKeyAgreement(with: m.publicKey), pairingKey: psk, client: client, server: server)
+    let km = LinkCrypto.longTermKey(shared: try c.sharedSecretFromKeyAgreement(with: m.publicKey), transcript: t, client: client, server: server)
     #expect(km != kc)
+}
+
+// MARK: - Commit / check number (SAS)
+
+/// Fixed inputs for the vectors below.
+private enum V {
+    static let client = String(repeating: "c", count: 32)
+    static let server = String(repeating: "5", count: 32)
+    static let ephC = Data(repeating: 0x01, count: 32)
+    static let ephS = Data(repeating: 0x02, count: 32)
+    static let nC = Data(repeating: 0x03, count: 32)
+    static let nS = Data(repeating: 0x04, count: 32)
+    /// Independent length-prefix encoding (4-byte big-endian length + bytes).
+    static func lp(_ fields: [Data]) -> Data {
+        fields.reduce(into: Data()) { out, f in
+            let n = UInt32(f.count)
+            out.append(contentsOf: [UInt8(n >> 24), UInt8(n >> 16 & 0xFF), UInt8(n >> 8 & 0xFF), UInt8(n & 0xFF)])
+            out.append(f)
+        }
+    }
+}
+
+@Test func commitmentMatchesSpec() {
+    let c = LinkCrypto.commitment(client: V.client, server: V.server, ephC: V.ephC, ephS: V.ephS, nonceS: V.nS)
+    let expected = Data(SHA256.hash(data: V.lp([Data("NL-commit-v1".utf8), Data(V.client.utf8), Data(V.server.utf8), V.ephC, V.ephS, V.nS])))
+    #expect(c == expected)
+    #expect(c.count == 32)
+    // Another nonce can't open the same commitment.
+    #expect(c != LinkCrypto.commitment(client: V.client, server: V.server, ephC: V.ephC, ephS: V.ephS, nonceS: V.nC))
+}
+
+@Test func transcriptAndSASMatchSpec() {
+    let t = LinkCrypto.transcript(client: V.client, server: V.server, ephC: V.ephC, ephS: V.ephS, nonceC: V.nC, nonceS: V.nS)
+    let expected = Data(SHA256.hash(data: V.lp([Data("NL-sas-v1".utf8), Data(V.client.utf8), Data(V.server.utf8), V.ephC, V.ephS, V.nC, V.nS])))
+    #expect(t == expected)
+    let first8 = t.prefix(8).reduce(UInt64(0)) { $0 << 8 | UInt64($1) }
+    #expect(LinkCrypto.sas(transcript: t) == String(format: "%06llu", first8 % 1_000_000))
+    #expect(LinkCrypto.sas(transcript: t) == "926209") // computed independently (Python hashlib)
+    // Hand-checked: 8 bytes 00…00 01 → "000001"; FF×8 = 18446744073709551615 → "551615".
+    #expect(LinkCrypto.sas(transcript: Data([0, 0, 0, 0, 0, 0, 0, 1]) + Data(count: 24)) == "000001")
+    #expect(LinkCrypto.sas(transcript: Data(repeating: 0xFF, count: 32)) == "551615")
+}
+
+@Test func sasChangesWhenAnyInputChanges() {
+    func sas(_ c: String = V.client, _ s: String = V.server, _ ec: Data = V.ephC, _ es: Data = V.ephS, _ nc: Data = V.nC, _ ns: Data = V.nS) -> String {
+        LinkCrypto.sas(transcript: LinkCrypto.transcript(client: c, server: s, ephC: ec, ephS: es, nonceC: nc, nonceS: ns))
+    }
+    let base = sas()
+    var flipped = V.nC; flipped[31] ^= 1
+    let variants = [
+        sas(String(repeating: "d", count: 32)), sas(V.client, String(repeating: "6", count: 32)),
+        sas(V.client, V.server, Data(repeating: 9, count: 32)), sas(V.client, V.server, V.ephC, Data(repeating: 9, count: 32)),
+        sas(V.client, V.server, V.ephC, V.ephS, flipped), sas(V.client, V.server, V.ephC, V.ephS, V.nC, Data(repeating: 9, count: 32)),
+        // Roles swapped.
+        sas(V.server, V.client, V.ephS, V.ephC, V.nS, V.nC),
+    ]
+    for v in variants { #expect(v != base) }
+}
+
+@Test func longTermKeyMatchesSpec() throws {
+    let a = try Curve25519.KeyAgreement.PrivateKey(rawRepresentation: Data(repeating: 0x11, count: 32))
+    let b = try Curve25519.KeyAgreement.PrivateKey(rawRepresentation: Data(repeating: 0x22, count: 32))
+    let shared = try a.sharedSecretFromKeyAgreement(with: b.publicKey)
+    let t = LinkCrypto.transcript(client: V.client, server: V.server, ephC: V.ephC, ephS: V.ephS, nonceC: V.nC, nonceS: V.nS)
+    let key = LinkCrypto.longTermKey(shared: shared, transcript: t, client: V.client, server: V.server)
+    let raw = shared.withUnsafeBytes { Data($0) }
+    let expected = HKDF<SHA256>.deriveKey(inputKeyMaterial: SymmetricKey(data: raw), salt: t,
+                                          info: V.lp([Data("NotchLink key v1".utf8), Data(V.client.utf8), Data(V.server.utf8)]),
+                                          outputByteCount: 32)
+    #expect(key == expected)
+    // A different transcript (e.g. a different nonce) gives a different key.
+    let t2 = LinkCrypto.transcript(client: V.client, server: V.server, ephC: V.ephC, ephS: V.ephS, nonceC: V.nS, nonceS: V.nC)
+    #expect(LinkCrypto.longTermKey(shared: shared, transcript: t2, client: V.client, server: V.server) != key)
 }
 
 @Test func linkMacsAreBoundToLabelAndFields() {
@@ -177,11 +257,11 @@ import Testing
     #expect(w.activeCode(at: t0) == nil)
 }
 
-@Test func pairingLocksAfterFiveFailuresForAMinute() {
+@Test func pairingLocksAfterTenFailuresInTotalForAMinute() {
     var w = PairingWindow()
     let t0 = Date(timeIntervalSince1970: 1_000_000)
     w.open(at: t0, code: "333333")
-    for i in 0..<4 { w.recordFailure(at: t0.addingTimeInterval(Double(i))) }
+    for i in 0..<9 { w.recordFailure(at: t0.addingTimeInterval(Double(i) * 0.5)) }
     #expect(w.activeCode(at: t0.addingTimeInterval(5)) == "333333")
     w.recordFailure(at: t0.addingTimeInterval(5))
     // Code discarded and pairing locked.
@@ -228,6 +308,9 @@ import Testing
     #expect(LinkFileName.sanitize("a\u{0000}b\u{001B}c.txt") == "abc.txt")
     #expect(LinkFileName.sanitize("photo\u{202E}gpj.app") == "photogpj.app")
     #expect(LinkFileName.sanitize("trailing. . ") == "trailing")
+    // A dot hidden behind a combining mark, or after other whitespace, is still stripped.
+    #expect(LinkFileName.sanitize(".\u{0301}profile") == "profile")
+    #expect(LinkFileName.sanitize("\u{00A0}.zshrc") == "zshrc")
     #expect(LinkFileName.sanitize("..") == "File")
     #expect(LinkFileName.sanitize("") == "File")
     #expect(LinkFileName.sanitize("/") == "File")

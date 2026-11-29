@@ -7,15 +7,19 @@ import Foundation
 public enum NotchLink {
     /// Bonjour service type (also listed under NSBonjourServices in Info.plist).
     public static let serviceType = "_notchlink._tcp"
-    public static let protocolVersion = 1
+    public static let protocolVersion = 2
     /// Largest payload of any single frame (control messages and file chunks alike).
     public static let maxPayload = 64 * 1024
     /// Files above this are declined.
     public static let maxFileSize: Int64 = 2 * 1024 * 1024 * 1024
     /// A pairing code stays valid this long.
     public static let codeLifetime: TimeInterval = 120
-    /// Failed pairing attempts allowed before a lockout.
+    /// Failed pairing attempts allowed from one address before it's locked out.
     public static let maxPairingFailures = 5
+    /// Failed pairing attempts allowed in total before the code is burned and pairing locks.
+    public static let maxPairingFailuresTotal = 10
+    /// How long both users have to compare the check number.
+    public static let sasTimeout: TimeInterval = 60
     public static let pairingLockout: TimeInterval = 60
     /// An offer nobody answers is declined after this long.
     public static let offerTimeout: TimeInterval = 60
@@ -41,14 +45,15 @@ public enum LinkMessageType: UInt8, CaseIterable, Sendable {
     case end = 0x24          // client → server: empty, after exactly `size` bytes
     case received = 0x25     // server → client: empty, file is saved
     case pairHello = 0x30    // client → server: {v, id, name, eph, mac}
-    case pairReply = 0x31    // server → client: {id, name, eph, mac}
-    case pairConfirm = 0x32  // client → server: 32-byte MAC
-    case pairDone = 0x33     // server → client: empty
+    case pairReply = 0x31    // server → client: {v, id, name, eph, commit, mac}
+    case pairConfirm = 0x32  // both ways, after the local user confirmed the check number: 32-byte MAC
+    case pairNonce = 0x34    // client → server: 32-byte nonce n_C
+    case pairReveal = 0x35   // server → client: 32-byte nonce n_S (opens the commitment)
 
     /// Messages whose payload must be empty.
     var mustBeEmpty: Bool {
         switch self {
-        case .poke, .accept, .decline, .end, .received, .pairDone: return true
+        case .poke, .accept, .decline, .end, .received: return true
         default: return false
         }
     }
@@ -56,7 +61,7 @@ public enum LinkMessageType: UInt8, CaseIterable, Sendable {
     /// Messages whose payload is exactly 32 raw bytes.
     var isFixed32: Bool {
         switch self {
-        case .challenge, .proof, .welcome, .pairConfirm: return true
+        case .challenge, .proof, .welcome, .pairConfirm, .pairNonce, .pairReveal: return true
         default: return false
         }
     }
@@ -142,10 +147,12 @@ public struct LinkPairMessage: Codable, Equatable, Sendable {
     public let name: String
     /// Ephemeral Curve25519 public key (32 bytes).
     public let eph: Data
+    /// Server only: SHA-256 commitment to its nonce n_S (32 bytes).
+    public let commit: Data?
     /// HMAC-SHA256 under the code-derived key (32 bytes).
     public let mac: Data
-    public init(id: String, name: String, eph: Data, mac: Data) {
-        v = NotchLink.protocolVersion; self.id = id; self.name = name; self.eph = eph; self.mac = mac
+    public init(id: String, name: String, eph: Data, commit: Data? = nil, mac: Data) {
+        v = NotchLink.protocolVersion; self.id = id; self.name = name; self.eph = eph; self.commit = commit; self.mac = mac
     }
 }
 
@@ -190,9 +197,11 @@ public enum LinkValidation {
         return o
     }
 
-    public static func pairMessage(_ data: Data) -> LinkPairMessage? {
+    /// A pairHello (`reply` false: no commitment allowed) or pairReply (`reply` true: 32-byte commitment required).
+    public static func pairMessage(_ data: Data, reply: Bool) -> LinkPairMessage? {
         guard let m = decode(LinkPairMessage.self, data), m.v == NotchLink.protocolVersion,
               isValidDeviceID(m.id), cleanName(m.name) != nil, m.eph.count == 32, m.mac.count == 32 else { return nil }
+        if reply { guard m.commit?.count == 32 else { return nil } } else { guard m.commit == nil else { return nil } }
         return m
     }
 
@@ -244,11 +253,29 @@ public enum LinkCrypto {
                                outputByteCount: 32)
     }
 
+    /// The server's commitment to its nonce, sent before it sees the client's nonce:
+    /// SHA256(lp("NL-commit-v1", id_C, id_S, eph_C, eph_S, n_S)).
+    public static func commitment(client: String, server: String, ephC: Data, ephS: Data, nonceS: Data) -> Data {
+        Data(SHA256.hash(data: lengthPrefixed([Data("NL-commit-v1".utf8), Data(client.utf8), Data(server.utf8), ephC, ephS, nonceS])))
+    }
+
+    /// The pairing transcript hash T = SHA256(lp("NL-sas-v1", id_C, id_S, eph_C, eph_S, n_C, n_S)).
+    public static func transcript(client: String, server: String, ephC: Data, ephS: Data, nonceC: Data, nonceS: Data) -> Data {
+        Data(SHA256.hash(data: lengthPrefixed([Data("NL-sas-v1".utf8), Data(client.utf8), Data(server.utf8), ephC, ephS, nonceC, nonceS])))
+    }
+
+    /// The 6-digit check number both users compare: first 8 bytes of T (big-endian) mod 1 000 000.
+    /// A man in the middle can't pick the server's nonce after seeing the client's (commitment) or the
+    /// client's after seeing the server's (it's sent before the reveal), so he gets one 1-in-a-million guess.
+    public static func sas(transcript t: Data) -> String {
+        let value = t.prefix(8).reduce(UInt64(0)) { $0 << 8 | UInt64($1) }
+        return String(format: "%06llu", value % 1_000_000)
+    }
+
     /// The long-term key stored for a peer: HKDF over a fresh Curve25519 shared secret, salted with
-    /// the pairing key, so learning the code later reveals nothing about it.
-    public static func longTermKey(shared: SharedSecret, pairingKey: SymmetricKey, client: String, server: String) -> SymmetricKey {
-        shared.hkdfDerivedSymmetricKey(using: SHA256.self,
-                                       salt: pairingKey.withUnsafeBytes { Data($0) },
+    /// the transcript T, so learning the code later reveals nothing about it.
+    public static func longTermKey(shared: SharedSecret, transcript t: Data, client: String, server: String) -> SymmetricKey {
+        shared.hkdfDerivedSymmetricKey(using: SHA256.self, salt: t,
                                        sharedInfo: lengthPrefixed([Data("NotchLink key v1".utf8), Data(client.utf8), Data(server.utf8)]),
                                        outputByteCount: 32)
     }
@@ -308,11 +335,11 @@ public struct AttemptLimiter: Equatable, Sendable {
 }
 
 /// The code a Mac shows while it can be paired: valid for `codeLifetime`, single use, and thrown
-/// away after too many failed attempts.
+/// away after too many failed attempts in total (per-address limits are kept by the caller).
 public struct PairingWindow: Equatable, Sendable {
     public private(set) var code: String?
     public private(set) var expiresAt: Date?
-    public private(set) var limiter = AttemptLimiter()
+    public private(set) var limiter = AttemptLimiter(maxFailures: NotchLink.maxPairingFailuresTotal)
 
     public init() {}
 
@@ -369,9 +396,12 @@ public enum LinkFileName {
         var name = raw.replacingOccurrences(of: "\\", with: "/").replacingOccurrences(of: ":", with: "/")
         name = name.split(separator: "/", omittingEmptySubsequences: true).last.map(String.init) ?? ""
         name = String(String.UnicodeScalarView(name.unicodeScalars.filter { !LinkValidation.isUnsafeScalar($0) }))
-        name = name.trimmingCharacters(in: .whitespacesAndNewlines)
-        while name.hasPrefix(".") || name.hasPrefix(" ") { name.removeFirst() }
-        while name.hasSuffix(".") || name.hasSuffix(" ") { name.removeLast() }
+        // Trim on scalars after NFC, so a dot followed by a combining mark can't hide a leading dot.
+        var scalars = Array(name.precomposedStringWithCanonicalMapping.unicodeScalars)
+        func trimmable(_ s: Unicode.Scalar) -> Bool { s == "." || s.properties.isWhitespace || s.properties.generalCategory == .nonspacingMark }
+        while let first = scalars.first, trimmable(first) { scalars.removeFirst() }
+        while let last = scalars.last, last == "." || last.properties.isWhitespace { scalars.removeLast() }
+        name = String(String.UnicodeScalarView(scalars))
         if name.isEmpty { name = "File" }
         if name.utf8.count > 200 {
             let (base, ext) = split(name)

@@ -21,7 +21,11 @@ final class NotchLinkManager: ObservableObject {
     @Published private(set) var nearby: [LinkPeer] = []
     /// This Mac's pairing code while it's shown.
     @Published private(set) var code: String?
+    /// The nearby Mac the shown code is for.
+    @Published private(set) var codePeer: String?
     @Published private(set) var codeExpires: Date?
+    /// A check number waiting for the user to compare (pairing isn't stored until they confirm).
+    @Published private(set) var sas: LinkSASPrompt?
     @Published private(set) var lockedUntil: Date?
     /// The incoming offer waiting for Accept/Decline.
     @Published private(set) var offer: LinkOfferInfo?
@@ -54,8 +58,10 @@ final class NotchLinkManager: ObservableObject {
     }
 
     var paired: [LinkPeerRecord] { settings.config.linkPeers }
-    var unpairedNearby: [LinkPeer] { nearby.filter { id in !paired.contains { $0.id == id.id } } }
+    func isPaired(_ id: String) -> Bool { paired.contains { $0.id == id } }
     func isNearby(_ id: String) -> Bool { nearby.contains { $0.id == id } }
+    /// The name saved when pairing. Names from Bonjour are never used for paired Macs.
+    func name(for id: String) -> String { paired.first { $0.id == id }?.name ?? "Unknown Mac" }
     /// Paired Macs that can be reached right now.
     var reachable: [LinkPeerRecord] { running ? paired.filter { isNearby($0.id) } : [] }
 
@@ -101,7 +107,8 @@ final class NotchLinkManager: ObservableObject {
         if running != wanted { running = wanted }
         if !wanted {
             nearby = []
-            code = nil; codeExpires = nil
+            code = nil; codeExpires = nil; codePeer = nil
+            sas = nil
             offer = nil
             transfers = []
             pairingPeer = nil
@@ -111,8 +118,19 @@ final class NotchLinkManager: ObservableObject {
 
     // MARK: Actions
 
-    func showCode() { engine?.openPairing() }
+    /// Shows a code for `peerID` (the only Mac that can use it).
+    func showCode(for peerID: String) {
+        pairMessages[peerID] = nil
+        engine?.openPairing(for: peerID)
+    }
     func hideCode() { engine?.closePairing() }
+
+    /// The user's answer to the check number. Cancel (or no answer in 60 s) ends the pairing.
+    func confirmSAS(match: Bool) {
+        guard let sas else { return }
+        engine?.confirmSAS(sas.id, match: match)
+        if !match { self.sas = nil }
+    }
 
     func pair(with peerID: String, code: String) {
         let digits = code.filter(\.isNumber)
@@ -184,22 +202,23 @@ final class NotchLinkManager: ObservableObject {
         guard running else { return }
         switch event {
         case .nearby(let list):
+            // Display only: saved names of paired Macs are never updated from Bonjour.
             nearby = list
-            // Keep saved names in step with what paired Macs call themselves.
-            var peers = settings.config.linkPeers
-            var changed = false
-            for i in peers.indices {
-                if let seen = list.first(where: { $0.id == peers[i].id }), seen.name != peers[i].name {
-                    peers[i].name = seen.name
-                    changed = true
-                }
-            }
-            if changed { settings.config.linkPeers = peers }
 
-        case .pairing(let newCode, let expires, let locked):
+        case .pairing(let newCode, let peerID, let expires, let locked):
             code = newCode
+            codePeer = peerID
             codeExpires = expires
             lockedUntil = locked
+
+        case .sas(let prompt):
+            sas = prompt
+            pairingPeer = nil
+            AppActions.shared.openSettingsPage(SettingsPage.link.rawValue)
+            NSApp.activate(ignoringOtherApps: true)
+
+        case .sasClosed(let id):
+            if sas?.id == id { sas = nil }
 
         case .paired(let peer):
             var peers = settings.config.linkPeers.filter { $0.id != peer.id }
@@ -213,7 +232,8 @@ final class NotchLinkManager: ObservableObject {
             pairMessages[peerID] = message
             if pairingPeer == peerID { pairingPeer = nil }
 
-        case .poked:
+        case .poked(let peerID):
+            guard isPaired(peerID) else { return }
             NotchModel.shared.wobble()
 
         case .pokeSent(let peerID, let ok):
@@ -222,7 +242,8 @@ final class NotchLinkManager: ObservableObject {
             }
 
         case .offer(let info):
-            guard offer == nil, !NotchModel.shared.locked else {
+            // Only from a Mac in the paired list (shown by its saved name), one at a time, never locked.
+            guard offer == nil, isPaired(info.peerID), !NotchModel.shared.locked else {
                 engine?.respond(to: info.id, accept: false)
                 return
             }
@@ -249,7 +270,7 @@ final class NotchLinkManager: ObservableObject {
             } else if let message {
                 ShelfModel.shared.showNotice(message)
             } else if direction == .sending, let ended {
-                ShelfModel.shared.showNotice("Sent to \(ended.peerName)")
+                ShelfModel.shared.showNotice("Sent to \(name(for: ended.peerID))")
             }
         }
     }
@@ -267,7 +288,7 @@ struct LinkOfferView: View {
             Image(nsImage: NSWorkspace.shared.icon(for: UTType(filenameExtension: (offer.fileName as NSString).pathExtension) ?? .data))
                 .resizable().frame(width: 40, height: 40)
             VStack(alignment: .leading, spacing: 2) {
-                Text("\(offer.peer.name) wants to send")
+                Text("\(link.name(for: offer.peerID)) wants to send")
                     .font(.system(size: 12, weight: .medium, design: .rounded))
                     .foregroundStyle(.white.opacity(0.6))
                     .lineLimit(1)
@@ -296,7 +317,7 @@ struct LinkTransferBar: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
             HStack(spacing: 6) {
-                Text(transfer.direction == .sending ? "Sending to \(transfer.peerName)" : "From \(transfer.peerName)")
+                Text(transfer.direction == .sending ? "Sending to \(link.name(for: transfer.peerID))" : "From \(link.name(for: transfer.peerID))")
                     .foregroundStyle(.white.opacity(0.55))
                 Text(transfer.fileName).lineLimit(1).truncationMode(.middle)
                 Spacer(minLength: 4)
@@ -407,16 +428,29 @@ struct NotchLinkSettingsPage: View {
                 Text("Send files and pokes to your other Macs on this network. Only Macs you pair can connect.")
             }
             if settings.config.linkEnabled {
+                if let sas = link.sas {
+                    Section {
+                        sasView(sas)
+                    } header: {
+                        Text(sas.replacing ? "Replace existing pairing with \(sas.peerName)?" : "Pair with \(sas.peerName)")
+                    } footer: {
+                        Text("Check this number matches on the other Mac. If it doesn't, cancel.")
+                    }
+                }
                 Section {
-                    LabeledContent("This Mac's code") { codeView }
-                    ForEach(link.unpairedNearby) { peer in pairRow(peer) }
-                    if link.unpairedNearby.isEmpty {
+                    ForEach(link.nearby) { peer in pairRow(peer) }
+                    if link.nearby.isEmpty {
                         Text("No other Macs nearby").foregroundStyle(.secondary)
+                    }
+                    TimelineView(.periodic(from: .now, by: 1)) { ctx in
+                        if let until = link.lockedUntil, until > ctx.date {
+                            Text("Too many tries. Wait a minute.").foregroundStyle(.secondary)
+                        }
                     }
                 } header: {
                     Text("Pair a Mac")
                 } footer: {
-                    Text("Show the code on one Mac and enter it on the other. Codes last 2 minutes.")
+                    Text("Show a code for the other Mac, then enter it there. Both Macs then show a number to compare.")
                 }
                 Section {
                     if link.paired.isEmpty {
@@ -433,33 +467,42 @@ struct NotchLinkSettingsPage: View {
         .formStyle(.grouped)
     }
 
-    private var codeView: some View {
-        TimelineView(.periodic(from: .now, by: 1)) { ctx in
-            if let code = link.code, let expires = link.codeExpires {
-                HStack(spacing: 10) {
-                    Text(code.prefix(3) + " " + code.suffix(3))
-                        .font(.system(size: 17, weight: .semibold, design: .monospaced))
-                        .textSelection(.enabled)
-                    let left = max(0, Int(expires.timeIntervalSince(ctx.date)))
-                    Text(String(format: "%d:%02d", left / 60, left % 60))
-                        .monospacedDigit().foregroundStyle(.secondary)
-                    Button("Hide") { link.hideCode() }
-                }
-            } else if let until = link.lockedUntil, until > ctx.date {
-                Text("Too many tries. Wait a minute.").foregroundStyle(.secondary)
-            } else {
-                Button("Show Code") { link.showCode() }
-            }
+    private func sasView(_ sas: LinkSASPrompt) -> some View {
+        HStack {
+            Text(sas.code.prefix(3) + " " + sas.code.suffix(3))
+                .font(.system(size: 22, weight: .semibold, design: .monospaced))
+            Spacer()
+            Button("Cancel") { link.confirmSAS(match: false) }
+            Button("Match") { link.confirmSAS(match: true) }
+                .keyboardShortcut(.defaultAction)
         }
     }
 
     private func pairRow(_ peer: LinkPeer) -> some View {
         VStack(alignment: .leading, spacing: 4) {
             HStack {
-                Label(peer.name, systemImage: "laptopcomputer")
+                Label {
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(peer.name)
+                        if link.isPaired(peer.id) {
+                            Text("Paired").font(.caption).foregroundStyle(.secondary)
+                        }
+                    }
+                } icon: {
+                    Image(systemName: "laptopcomputer")
+                }
                 Spacer()
                 if link.pairingPeer == peer.id {
                     ProgressView().controlSize(.small)
+                } else if let code = link.code, link.codePeer == peer.id, let expires = link.codeExpires {
+                    Text(code.prefix(3) + " " + code.suffix(3))
+                        .font(.system(size: 17, weight: .semibold, design: .monospaced))
+                    TimelineView(.periodic(from: .now, by: 1)) { ctx in
+                        let left = max(0, Int(expires.timeIntervalSince(ctx.date)))
+                        Text(String(format: "%d:%02d", left / 60, left % 60))
+                            .monospacedDigit().foregroundStyle(.secondary)
+                    }
+                    Button("Hide") { link.hideCode() }
                 } else if form.open == peer.id {
                     TextField("Code", text: Binding(get: { form.codes[peer.id] ?? "" },
                                                     set: { form.codes[peer.id] = String($0.filter(\.isNumber).prefix(6)) }),
@@ -472,7 +515,10 @@ struct NotchLinkSettingsPage: View {
                         .disabled((form.codes[peer.id] ?? "").count != 6)
                     Button("Cancel") { form.open = nil; form.codes[peer.id] = nil }
                 } else {
+                    Button("Show Code") { link.showCode(for: peer.id) }
+                        .disabled(link.sas != nil)
                     Button("Enter Code…") { form.open = peer.id }
+                        .disabled(link.sas != nil)
                 }
             }
             if let message = link.pairMessages[peer.id] {
