@@ -463,18 +463,24 @@ private struct CompactActivity: View {
             WatchingMark(service: watching.service)
         case .timer, .transient(.timerDone):
             Image(systemName: "timer").foregroundStyle(.orange)
-        case .hud(let kind, _, let muted):
+        case .hud(let kind, let level, let muted):
+            // The output's own symbol when that's on (AirPods, display…); otherwise the speaker or
+            // sun, whose waves / rays fill to the level as it changes.
+            let device = kind != .brightness && !muted && settings.config.hudShowsDevice ? AudioDevices.shared.current?.symbol : nil
             HStack(spacing: 6) {
-                Image(systemName: kind == .brightness ? "sun.max.fill"
-                      : muted ? "speaker.slash.fill"
-                      : (settings.config.hudShowsDevice ? (AudioDevices.shared.current?.symbol ?? "speaker.wave.2.fill") : "speaker.wave.2.fill"))
+                Image(systemName: device ?? HUDGlyph.symbol(brightness: kind == .brightness, muted: muted),
+                      variableValue: device == nil ? HUDGlyph.variableValue(level: Double(level), muted: muted) : nil)
+                    .symbolEffect(.bounce, value: muted)
                 Text(kind == .brightness ? "Display" : "Sound").font(.system(size: 12, weight: .semibold)).lineLimit(1).fixedSize()
             }
                 .font(.system(size: 13, weight: .semibold))
                 .contentTransition(.symbolEffect(.replace))
         case .device:
-            if case .device(_, let symbol, _) = model.transient {
-                Image(systemName: symbol).font(.system(size: 15, weight: .semibold))
+            if case .device(_, let symbol, let level) = model.transient {
+                // Bounces in as it connects; symbols with variable layers fill to the battery level.
+                Image(systemName: symbol, variableValue: level.map { Double($0) / 100 })
+                    .font(.system(size: 15, weight: .semibold))
+                    .modifier(AppearBounce())
             }
         case .locked:
             if settings.config.lockedIndicator == "icon" {
@@ -487,7 +493,7 @@ private struct CompactActivity: View {
         case .transient(.charging(_, let state)):
             switch state {
             case .charging where settings.config.chargingAnimation == "pulse": PulsingBolt()
-            case .charging: Image(systemName: "bolt.fill").foregroundStyle(.green)
+            case .charging: Image(systemName: "bolt.fill").foregroundStyle(.green).modifier(AppearBounce())
             case .onHold: Image(systemName: "powerplug.fill").foregroundStyle(.orange)
             case .charged: Image(systemName: "checkmark.circle.fill").foregroundStyle(.green)
             case .onBattery: Image(systemName: SFSymbol.unpluggedPlug).foregroundStyle(.white)
@@ -495,8 +501,9 @@ private struct CompactActivity: View {
         case .transient(.lowBattery):
             Image(systemName: "battery.25percent").foregroundStyle(.red)
         case .transient(.accessoryBattery(_, let symbol, let level)):
-            Image(systemName: symbol).font(.system(size: 15, weight: .semibold))
+            Image(systemName: symbol, variableValue: Double(level) / 100).font(.system(size: 15, weight: .semibold))
                 .foregroundStyle(level <= 10 ? .red : .white)
+                .modifier(AppearBounce())
         case .transient(.screenshot(let url)):
             ScreenshotPeekThumb(url: url)
         case .transient(.event(_, _, let colorHex)):
@@ -509,6 +516,7 @@ private struct CompactActivity: View {
                 Image(systemName: mode.symbol)
                     .font(.system(size: 13, weight: .semibold))
                     .foregroundStyle(on ? FocusLabel.tint(mode.tint) : .white.opacity(0.55))
+                    .modifier(AppearBounce(enabled: on))
                 Text(mode.name).font(FocusLabel.font).lineLimit(1).truncationMode(.tail)
                     .frame(maxWidth: FocusLabel.maxNameWidth, alignment: .leading)
                     .fixedSize()
@@ -1209,6 +1217,28 @@ struct BreathingGlow: View {
             .frame(width: 18, height: 18)
         }
     }
+}
+
+// MARK: - Symbol effects
+
+/// One SF Symbol bounce shortly after the view appears (a device connecting, the charger going
+/// in, Focus turning on). Runs once; nothing repeats while idle.
+struct AppearBounce: ViewModifier {
+    var enabled = true
+    @StateObject private var trigger = BounceTrigger()
+
+    func body(content: Content) -> some View {
+        content
+            .symbolEffect(.bounce.up.byLayer, value: trigger.count)
+            .onAppear {
+                guard enabled else { return }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.22) { trigger.count += 1 }
+            }
+    }
+}
+
+private final class BounceTrigger: ObservableObject {
+    @Published var count = 0
 }
 
 // MARK: - Media button

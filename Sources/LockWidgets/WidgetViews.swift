@@ -107,7 +107,7 @@ enum TimeFormat {
 private func degrees(_ value: Double) -> String { "\(Int(value.rounded()))°" }
 
 /// Temperature colours (Celsius anchors).
-private func temperatureColor(celsius t: Double) -> Color {
+func temperatureColor(celsius t: Double) -> Color {
     let anchors: [(Double, (Double, Double, Double))] = [
         (-15, (0.36, 0.36, 0.95)), (0, (0.30, 0.60, 1.00)), (10, (0.30, 0.85, 0.95)),
         (18, (0.45, 0.88, 0.45)), (24, (0.98, 0.85, 0.30)), (30, (0.98, 0.58, 0.22)), (38, (0.92, 0.25, 0.22)),
@@ -152,9 +152,12 @@ struct WidgetStripView: View {
         let spacing = CGFloat(cfg.spacing) * k
         let theme = WidgetTheme.resolve(settings: settings, store: store, screenKey: screenKey)
 
-        Group {
+        let showsStrip = cfg.infoStripEnabled && cfg.infoStripItems.contains(where: \.enabled)
+        VStack(spacing: 14 * k) {
+            // The info strip sits above the widget row (its own spot in the free arrangement).
+            InfoStripView()
             if entries.isEmpty {
-                if isPreview {
+                if isPreview && !showsStrip {
                     WidgetContainer {
                         Label("No widgets turned on", systemImage: "square.grid.2x2")
                             .font(rounded(13 * k, .medium))
@@ -167,6 +170,7 @@ struct WidgetStripView: View {
                 }
             }
         }
+        .animation(.spring(response: 0.4, dampingFraction: 0.82), value: showsStrip)
         .padding(16 * k)
         .shadow(color: theme.floating && !theme.glass ? theme.shadow : .clear, radius: 8 * k, y: 3 * k)
         .environment(\.uiScale, k)
@@ -255,10 +259,11 @@ struct FreeWidgetsView: View {
 
     var body: some View {
         let entries = settings.config.widgets.filter(\.enabled)
-        FreeLayout(placements: entries.map { settings.placement(for: $0.kind) }) {
+        FreeLayout(placements: entries.map { settings.placement(for: $0.kind) } + [settings.infoStripPlacement]) {
             ForEach(entries) { entry in
                 SingleWidgetView(entry: entry, screenKey: screenKey).fixedSize()
             }
+            SingleInfoStripView(screenKey: screenKey).fixedSize()
         }
     }
 }
@@ -846,118 +851,7 @@ struct PeripheralsWidget: View {
     }
 }
 
-// MARK: - Lock-screen player (below the widgets)
-
-/// Glass media player for whatever is playing system-wide (Spotify, Music, YouTube Music in a
-/// browser, Podcasts…). Its buttons work on the lock screen.
-struct LockPlayerCard: View {
-    @ObservedObject private var media = MediaController.shared
-    @Environment(\.uiScale) private var k
-    @Environment(\.widgetTheme) private var theme
-    @Environment(\.isWidgetPreview) private var isPreview
-
-    var body: some View {
-        if let info = media.info {
-            card(info)
-        } else if isPreview {
-            card(NowPlayingInfo(title: "Nothing playing", artist: "Play something in any app", album: "",
-                                isPlaying: false, duration: 0, elapsed: 0, elapsedDate: Date(), rate: 1,
-                                bundleIdentifier: nil, appName: nil))
-                .opacity(0.7)
-        }
-    }
-
-    private func card(_ info: NowPlayingInfo) -> some View {
-        let accent = theme.lightGlyphs ? media.artworkColor : theme.glyph
-        let shape = RoundedRectangle(cornerRadius: 26 * k, style: .continuous)
-        return VStack(spacing: 12 * k) {
-            HStack(spacing: 12 * k) {
-                artwork
-                VStack(alignment: .leading, spacing: 2 * k) {
-                    Text(info.displayTitle).font(rounded(16 * k, .semibold)).foregroundStyle(theme.glyph)
-                    Text(info.artist).font(rounded(13 * k, .medium)).foregroundStyle(theme.secondary)
-                }
-                .lineLimit(1)
-                Spacer(minLength: 8 * k)
-                if let icon = info.appIcon {
-                    Image(nsImage: icon).resizable().frame(width: 22 * k, height: 22 * k).opacity(0.9)
-                }
-            }
-            TimelineView(.periodic(from: .now, by: 1)) { ctx in
-                let position = info.currentPosition(at: ctx.date)
-                VStack(spacing: 4 * k) {
-                    GeometryReader { geo in
-                        Capsule().fill(theme.glyph.opacity(0.2))
-                            .overlay(alignment: .leading) {
-                                Capsule().fill(accent)
-                                    .frame(width: info.duration > 0 ? geo.size.width * CGFloat(position / info.duration) : 0)
-                            }
-                            .contentShape(Rectangle())
-                            .onTapGesture(coordinateSpace: .local) { location in
-                                guard info.duration > 0, geo.size.width > 0 else { return }
-                                media.seek(to: info.duration * Double(location.x / geo.size.width))
-                            }
-                    }
-                    .frame(height: 5 * k)
-                    HStack {
-                        Text(clock(position))
-                        Spacer()
-                        Text(info.duration > 0 ? "-" + clock(max(0, info.duration - position)) : "Live")
-                    }
-                    .font(rounded(10 * k, .medium))
-                    .monospacedDigit()
-                    .foregroundStyle(theme.secondary)
-                }
-            }
-            HStack(spacing: 40 * k) {
-                control("backward.fill", 20) { media.previous() }
-                control(info.isPlaying ? "pause.fill" : "play.fill", 28) { media.playPause() }
-                control("forward.fill", 20) { media.next() }
-            }
-        }
-        .padding(16 * k)
-        .frame(width: 340 * k)
-        .background(GlassBackground(shape: shape))
-    }
-
-    private var artwork: some View {
-        FlippingArtwork(size: 56 * k, radius: 12 * k)
-    }
-
-    private func control(_ symbol: String, _ size: CGFloat, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            Image(systemName: symbol)
-                .font(.system(size: size * k, weight: .semibold))
-                .foregroundStyle(theme.glyph)
-                .frame(width: 44 * k, height: 36 * k)
-                .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-    }
-
-    private func clock(_ seconds: Double) -> String {
-        let s = Int(seconds.rounded(.down))
-        return String(format: "%d:%02d", s / 60, s % 60)
-    }
-}
-
-/// The music player as its own movable piece on the lock screen.
-struct LockPlayerSection: View {
-    @EnvironmentObject private var settings: AppSettings
-    @ObservedObject private var media = MediaController.shared
-    @Environment(\.isWidgetPreview) private var isPreview
-    var screenKey: String? = nil
-
-    var body: some View {
-        if settings.config.lockScreenPlayer, media.info != nil || isPreview {
-            LockPlayerCard()
-                .environment(\.uiScale, settings.lockScale)
-                .environment(\.widgetTheme, WidgetTheme.resolve(settings: settings, store: WidgetStore.shared, screenKey: screenKey))
-                .shadow(color: .black.opacity(0.18), radius: 12, y: 4)
-                .padding(12)
-        }
-    }
-}
+// The lock-screen player lives in LockPlayer.swift.
 
 /// Places the widgets at their placement and the player either at its own placement or, when it
 /// has none, centred just under the widgets.
@@ -981,6 +875,14 @@ struct LockLayout: Layout {
         var p: CGPoint
         if let player {
             p = player.origin(for: cardSize, in: bounds.size)
+            // Same rule as the real lock screen: the player never covers the widgets. LockReflow
+            // works bottom-up (AppKit), so flip y in and out.
+            let h = bounds.height
+            let flip: (CGRect) -> CGRect = { CGRect(x: $0.minX, y: h - $0.maxY, width: $0.width, height: $0.height) }
+            let resolved = LockReflow.resolve(player: flip(CGRect(origin: p, size: cardSize)),
+                                              widgets: flip(CGRect(origin: o, size: stripSize)),
+                                              screen: CGRect(origin: .zero, size: bounds.size), gap: 4)
+            p = flip(resolved).origin
         } else {
             p = CGPoint(x: o.x + stripSize.width / 2 - cardSize.width / 2, y: o.y + stripSize.height + gap)
             p.x = min(max(0, p.x), max(0, bounds.width - cardSize.width))

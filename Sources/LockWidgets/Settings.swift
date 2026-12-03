@@ -183,6 +183,19 @@ struct Config: Codable, Equatable {
     var freeLayout: Bool = false
     var widgetPlacements: [String: ScreenPlacement] = [:]
     var lockScreenAutoSize: Bool = true
+    /// Info strip above the lock-screen widgets: gauges or one line of text, items in this order.
+    /// New fields: old configs merge over these defaults.
+    var infoStripEnabled: Bool = true
+    var infoStripStyle: InfoStripStyle = .text
+    var infoStripItems: [InfoStripEntry] = InfoStripEntry.defaults
+    /// Gauges and symbols coloured by value (temperature, charge, air quality) vs monochrome.
+    var infoStripTinted: Bool = true
+    /// Lock-screen player: what the side buttons do, which extra controls show, size and tilt.
+    var lockPlayerSkip: PlayerSkipMode = .track
+    var lockPlayerShowLike: Bool = true
+    var lockPlayerShowOutput: Bool = true
+    var lockPlayerOpensLarge: Bool = false
+    var lockPlayerTilt: Bool = true
     /// Live activities turned off: "charging", "devices", "volume", "unlock", "timer", "nowPlaying".
     var disabledActivities: [String] = []
     var shelfItems: [String] = []
@@ -314,6 +327,7 @@ struct Config: Codable, Equatable {
         }
         guard var config = decoded else { return Config() }
         config.widgets = WidgetEntry.normalized(config.widgets)
+        config.infoStripItems = InfoStripEntry.normalized(config.infoStripItems)
         // Mission Control hiding is now opt-in (fullscreen hiding stays on); switch it off once.
         if saved["missionControlMigrated"] == nil {
             config.notchHideInMissionControl = false
@@ -444,6 +458,13 @@ final class AppSettings: ObservableObject {
         )
     }
 
+    /// The info strip's spot in the free arrangement: its saved spot, or just above the widget group.
+    var infoStripPlacement: ScreenPlacement {
+        if let saved = config.widgetPlacements[InfoStripView.placementKey] { return saved }
+        let base = config.lockScreenPlacement
+        return ScreenPlacement(x: base.x, y: base.y - 0.1).clamped()
+    }
+
     /// The player's spot when it has none of its own in the free arrangement.
     var defaultFreePlayerPlacement: ScreenPlacement {
         ScreenPlacement(x: config.lockScreenPlacement.x, y: min(0.9, config.lockScreenPlacement.y + 0.2))
@@ -452,7 +473,7 @@ final class AppSettings: ObservableObject {
     /// Lock-screen widget size: automatic from the main display's height, or the manual slider.
     var lockScale: CGFloat {
         guard config.lockScreenAutoSize else { return CGFloat(config.lockScreenScale) }
-        let height = NSScreen.screens.first?.frame.height ?? 1112
+        let height = LockDisplay.screen()?.frame.height ?? 1112
         return min(1.4, max(0.7, 0.95 * height / 1112))
     }
 

@@ -355,7 +355,7 @@ struct LockCanvas: View {
     @ObservedObject private var thumbnails = WallpaperThumbnails.shared
 
     var body: some View {
-        let screen = NSScreen.screens.first
+        let screen = LockDisplay.screen()
         let screenSize = screen?.frame.size ?? CGSize(width: 1470, height: 956)
         let key = screen.map(WallpaperBaker.key(for:))
         let wallpaperURL = screen.flatMap { AppDelegate.shared?.baker?.originalWallpaper(for: $0) ?? NSWorkspace.shared.desktopImageURL(for: $0) }
@@ -415,8 +415,9 @@ struct LockCanvas: View {
     @ViewBuilder
     private func freeContent(key: String?, screenSize: CGSize) -> some View {
         let entries = settings.config.widgets.filter(\.enabled)
+        let stripKey = InfoStripView.placementKey
         FreeLayout(placements: entries.map { settings.placement(for: $0.kind) }
-                   + [settings.config.playerPlacement ?? settings.defaultFreePlayerPlacement]) {
+                   + [settings.config.playerPlacement ?? settings.defaultFreePlayerPlacement, settings.infoStripPlacement]) {
             ForEach(entries) { entry in
                 SingleWidgetView(entry: entry, screenKey: key)
                     .fixedSize()
@@ -430,6 +431,11 @@ struct LockCanvas: View {
                 .contentShape(Rectangle())
                 .scaleEffect(drag.target == .player ? 1.04 : 1)
                 .gesture(interactive ? dragGesture(.player, screen: screenSize) : nil)
+            SingleInfoStripView(screenKey: key)
+                .fixedSize()
+                .contentShape(Rectangle())
+                .scaleEffect(drag.target == .widget(stripKey) ? 1.06 : 1)
+                .gesture(interactive ? dragGesture(.widget(stripKey), screen: screenSize) : nil)
         }
         .frame(width: screenSize.width, height: screenSize.height)
         .animation(.spring(response: 0.3, dampingFraction: 0.75), value: drag.target)
@@ -445,7 +451,9 @@ struct LockCanvas: View {
                     case .widgets:
                         drag.start = settings.config.lockScreenPlacement
                     case .widget(let kind):
-                        drag.start = WidgetKind(rawValue: kind).map { settings.placement(for: $0) }
+                        drag.start = kind == InfoStripView.placementKey
+                            ? settings.infoStripPlacement
+                            : WidgetKind(rawValue: kind).map { settings.placement(for: $0) }
                     case .player:
                         if settings.config.freeLayout {
                             drag.start = settings.config.playerPlacement ?? settings.defaultFreePlayerPlacement
@@ -484,7 +492,7 @@ struct PlacementEditor: View {
     @StateObject private var drag = DragState()
 
     var body: some View {
-        let screenSize = NSScreen.screens.first?.frame.size ?? CGSize(width: 1470, height: 956)
+        let screenSize = LockDisplay.screen()?.frame.size ?? CGSize(width: 1470, height: 956)
         GeometryReader { geo in
             let scale = geo.size.width / screenSize.width
             LockCanvas(interactive: interactive, dimSystemUI: true, drag: drag)
@@ -518,7 +526,7 @@ final class LockPreviewController {
     private var window: NSWindow?
 
     func show() {
-        guard window == nil, let screen = NSScreen.screens.first else { return }
+        guard window == nil, let screen = LockDisplay.screen() else { return }
         let w = PreviewWindow(contentRect: screen.frame, styleMask: [.borderless], backing: .buffered, defer: false)
         w.setFrame(screen.frame, display: false)
         w.level = .screenSaver
@@ -598,6 +606,8 @@ private struct WidgetsTab: View {
 
     var body: some View {
         Form {
+            InfoStripSettings()
+
             Section {
                 ForEach($settings.config.widgets) { $entry in
                     HStack(spacing: 12) {
@@ -639,6 +649,63 @@ private struct WidgetsTab: View {
             }
         }
         .formStyle(.grouped)
+    }
+}
+
+/// Info strip: on/off, Gauges or Text, colour, and which items show in which order.
+private struct InfoStripSettings: View {
+    @EnvironmentObject private var settings: AppSettings
+
+    var body: some View {
+        Section {
+            Toggle("Show info strip", isOn: $settings.config.infoStripEnabled)
+            if settings.config.infoStripEnabled {
+                Picker("Style", selection: $settings.config.infoStripStyle) {
+                    ForEach(InfoStripStyle.allCases) { Text($0.title).tag($0) }
+                }
+                .pickerStyle(.segmented)
+                Toggle("Colour by value", isOn: $settings.config.infoStripTinted)
+                ForEach($settings.config.infoStripItems) { $entry in
+                    HStack(spacing: 12) {
+                        Image(systemName: entry.item.symbol)
+                            .font(.system(size: 14, weight: .semibold))
+                            .foregroundStyle(entry.enabled ? Color.accentColor : .secondary)
+                            .frame(width: 24)
+                        Text(entry.item.title).lineLimit(1)
+                        Spacer(minLength: 12)
+                        moveButton(entry.item, by: -1, symbol: "chevron.up")
+                        moveButton(entry.item, by: 1, symbol: "chevron.down")
+                        Toggle("", isOn: $entry.enabled).labelsHidden().toggleStyle(.switch)
+                    }
+                    .padding(.vertical, 1)
+                }
+                .onMove { from, to in
+                    withAnimation(.spring(response: 0.35, dampingFraction: 0.85)) {
+                        settings.config.infoStripItems.move(fromOffsets: from, toOffset: to)
+                    }
+                }
+            }
+        } header: {
+            Text("Info strip")
+        } footer: {
+            Text("Weather, batteries, air quality, sunrise and your next event above the widgets, as small gauges or one line. Drag rows or use the arrows to reorder.")
+        }
+    }
+
+    private func moveButton(_ item: InfoStripItem, by offset: Int, symbol: String) -> some View {
+        let items = settings.config.infoStripItems
+        let index = items.firstIndex { $0.item == item } ?? 0
+        let possible = items.indices.contains(index + offset)
+        return Button {
+            withAnimation(.spring(response: 0.35, dampingFraction: 0.85)) {
+                settings.config.infoStripItems = InfoStripEntry.move(items, item: item, by: offset)
+            }
+        } label: {
+            Image(systemName: symbol).font(.system(size: 11, weight: .semibold)).frame(width: 18, height: 18)
+        }
+        .buttonStyle(.borderless)
+        .disabled(!possible)
+        .help(offset < 0 ? "Move up" : "Move down")
     }
 }
 
@@ -978,6 +1045,31 @@ private struct LockScreenTab: View {
                 Text("Lock screen")
             } footer: {
                 Text("Widgets appear when you lock your Mac. Press ⌃⌘Q to lock.")
+            }
+
+            Section {
+                Picker("Side buttons", selection: $settings.config.lockPlayerSkip) {
+                    ForEach(PlayerSkipMode.allCases) { Text($0.title).tag($0) }
+                }
+                Toggle("Like button", isOn: $settings.config.lockPlayerShowLike)
+                Toggle("Audio output button", isOn: $settings.config.lockPlayerShowOutput)
+                Toggle("Open large", isOn: $settings.config.lockPlayerOpensLarge)
+                Toggle("Tilt artwork toward the pointer", isOn: $settings.config.lockPlayerTilt)
+            } header: {
+                Text("Music player")
+            } footer: {
+                Text("Click the artwork to switch between compact and large. Like uses each app's own button: Favourite in Music, Liked Songs in Spotify, Like in YouTube Music.")
+            }
+            .disabled(!settings.config.lockScreenPlayer)
+
+            Section {
+                PlacementEditor(interactive: false)
+                    .frame(maxHeight: 320)
+                Button("Open full-screen preview") { AppActions.shared.showLockPreview() }
+            } header: {
+                Text("Preview")
+            } footer: {
+                Text("Your lock screen with the current settings and live data. It updates as you change options; nothing is locked.")
             }
 
             Section {

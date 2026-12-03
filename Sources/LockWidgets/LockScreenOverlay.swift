@@ -3,8 +3,26 @@ import QuartzCore
 import Combine
 import OSLog
 import SwiftUI
+import LockWidgetsCore
 
 let lockLog = Logger(subsystem: "com.k2a.LockWidgets", category: "lockscreen")
+
+/// The display the lock screen (and its widgets) belong on: the one with the menu bar, else the
+/// built-in display, else the first. Never `NSScreen.main`, which follows keyboard focus.
+@MainActor
+enum LockDisplay {
+    static func displayID(_ screen: NSScreen) -> CGDirectDisplayID? {
+        (screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value
+    }
+
+    static func screen() -> NSScreen? {
+        let screens = NSScreen.screens
+        let ids = screens.compactMap(displayID)
+        guard let id = LockDisplayPicker.pick(displays: ids, main: CGMainDisplayID(),
+                                              isBuiltIn: { CGDisplayIsBuiltin($0) != 0 }) else { return screens.first }
+        return screens.first { displayID($0) == id } ?? screens.first
+    }
+}
 
 /// Private SkyLight (window server) calls that let a window live in a system space above the
 /// lock screen. Loaded with dlsym so a missing symbol just disables the feature.
@@ -83,6 +101,9 @@ final class LockScreenOverlay: ObservableObject {
     /// One window per display, created once and moved into the lock-screen space once.
     private var windows: [String: NSWindow] = [:]
     private var lockPoll: Timer?
+    /// Fast session check that runs only while locked (stopped on unlock).
+    private var lockedPoll: Timer?
+    private var unlockGate = UnlockPollGate(grace: 1.0, needed: 2)
     fileprivate var pollMismatches = 0
     private var previewHide: DispatchWorkItem?
     private var observers: [(NotificationCenter, NSObjectProtocol)] = []
@@ -117,6 +138,8 @@ final class LockScreenOverlay: ObservableObject {
         let timer = Timer(timeInterval: 3, repeats: true) { _ in
             MainActor.assumeIsolated {
                 guard let overlay = AppDelegate.shared?.lockOverlay else { return }
+                // While locked the fast check owns unlocking; this one only catches a missed lock.
+                guard !overlay.isLocked else { overlay.pollMismatches = 0; return }
                 // Act only when two checks in a row disagree with our state, so a session flag
                 // that updates a moment after the notification can't flicker the widgets.
                 let locked = Self.sessionIsLocked()
@@ -178,6 +201,56 @@ final class LockScreenOverlay: ObservableObject {
         return dict["CGSSessionScreenIsLocked"] as? Bool ?? false
     }
 
+    /// Locked, or this session isn't on the console (another user switched in): either way the
+    /// lock-screen widgets must stay up.
+    static func sessionStillLocked() -> Bool {
+        guard let dict = CGSessionCopyCurrentDictionary() as? [String: Any] else { return false }
+        return LockSession.isLocked(screenIsLocked: dict["CGSSessionScreenIsLocked"] as? Bool,
+                                    onConsole: dict[kCGSessionOnConsoleKey] as? Bool)
+    }
+
+    /// Every 0.5 s while locked: unlock straight away if the session is unlocked but the
+    /// notification hasn't come (widgets used to linger over the desktop), and put back any lock
+    /// window that went missing while still locked.
+    private func startLockedPoll() {
+        lockedPoll?.invalidate()
+        unlockGate.didLock(at: Date())
+        let timer = Timer(timeInterval: 0.5, repeats: true) { _ in
+            MainActor.assumeIsolated {
+                AppDelegate.shared?.lockOverlay?.lockedTick()
+            }
+        }
+        timer.tolerance = 0.1
+        RunLoop.main.add(timer, forMode: .common)
+        lockedPoll = timer
+    }
+
+    private func stopLockedPoll() {
+        lockedPoll?.invalidate()
+        lockedPoll = nil
+    }
+
+    fileprivate func lockedTick() {
+        guard isLocked else { stopLockedPoll(); return }
+        if unlockGate.observe(sessionLocked: Self.sessionStillLocked(), at: Date()) {
+            didUnlock(source: "session poll")
+            return
+        }
+        guard enabled, isShowing else { return }
+        var missing = targetScreens.contains { screen in
+            let key = WallpaperBaker.key(for: screen)
+            return windows[key] == nil || windows[key + "#player"] == nil
+        }
+        if missing { ensureWindows() }
+        for window in windows.values where !window.isVisible || window.alphaValue < 1 {
+            SkyLight.shared.moveToLockScreen(window)
+            window.orderFrontRegardless()
+            window.alphaValue = 1
+            missing = true
+        }
+        if missing { lockLog.notice("Re-presented lock window(s) that went missing while locked") }
+    }
+
     private var enabled: Bool {
         guard let cfg = settings?.config else { return false }
         return cfg.lockScreenWidgets && !cfg.wallpaperMode
@@ -186,6 +259,8 @@ final class LockScreenOverlay: ObservableObject {
     private func didLock(source: String) {
         guard !isLocked else { return }
         isLocked = true
+        startLockedPoll()
+        if let cfg = settings?.config { LockPlayerState.shared.reset(opensLarge: cfg.lockPlayerOpensLarge) }
         withAnimation(IslandMotion.activity) { NotchModel.shared.locked = true }
         NotchModel.shared.hidePrivateTransient()
         AppDelegate.shared?.notch?.collapse()
@@ -199,6 +274,7 @@ final class LockScreenOverlay: ObservableObject {
     private func didUnlock(source: String) {
         guard isLocked else { return }
         isLocked = false
+        stopLockedPoll()
         withAnimation(IslandMotion.activity) { NotchModel.shared.locked = false }
         lockLog.notice("Unlocked (\(source, privacy: .public))")
         hide()
@@ -221,7 +297,8 @@ final class LockScreenOverlay: ObservableObject {
     private var targetScreens: [NSScreen] {
         let all = NSScreen.screens
         if settings?.config.allDisplays == true { return all }
-        return Array(all.prefix(1)) // the primary display (the one with the menu bar)
+        // The display with the menu bar (CGMainDisplayID), else the built-in one.
+        return LockDisplay.screen().map { [$0] } ?? Array(all.prefix(1))
     }
 
     /// Creates any missing windows: one for the widgets and one for the player per display, each sized
@@ -305,6 +382,11 @@ final class LockScreenOverlay: ObservableObject {
             let origin = placement.origin(for: size, in: screen.frame.size)
             frame = NSRect(x: screen.frame.minX + origin.x, y: screen.frame.maxY - origin.y - size.height,
                            width: size.width, height: size.height)
+        }
+        // The player (which grows in its large layout) never covers the widgets: it moves below
+        // them, or above when there's no room.
+        if panel?.role == .player, let widgets = windows[WallpaperBaker.key(for: screen)] {
+            frame = LockReflow.resolve(player: frame, widgets: widgets.frame, screen: screen.frame, gap: 4)
         }
         if window.frame != frame { window.setFrame(frame, display: true) }
     }

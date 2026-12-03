@@ -11,6 +11,9 @@ public struct DailyForecast: Codable, Equatable, Identifiable, Sendable {
     public var high: Double
     public var low: Double
     public var code: Int
+    /// Absolute times (nil when the service didn't send them).
+    public var sunrise: Date? = nil
+    public var sunset: Date? = nil
     public var id: Date { date }
 }
 
@@ -32,6 +35,15 @@ public struct WeatherSnapshot: Codable, Equatable, Sendable {
 
     public var condition: String { WeatherCode.describe(code) }
     public var symbol: String { WeatherCode.symbol(code, isDay: isDay) }
+
+    /// The next sunrise or sunset from the forecast days that have both.
+    public func nextSunEvent(now: Date = Date()) -> SunEvent? {
+        let days = daily.compactMap { day -> (sunrise: Date, sunset: Date)? in
+            guard let rise = day.sunrise, let set = day.sunset else { return nil }
+            return (rise, set)
+        }
+        return SunEvent.next(days: days, now: now)
+    }
 }
 
 public struct GeoPlace: Codable, Equatable, Sendable {
@@ -61,7 +73,7 @@ public enum OpenMeteo {
             URLQueryItem(name: "latitude", value: String(format: "%.3f", latitude)),
             URLQueryItem(name: "longitude", value: String(format: "%.3f", longitude)),
             URLQueryItem(name: "current", value: "temperature_2m,apparent_temperature,weather_code,is_day,relative_humidity_2m,wind_speed_10m"),
-            URLQueryItem(name: "daily", value: "weather_code,temperature_2m_max,temperature_2m_min"),
+            URLQueryItem(name: "daily", value: "weather_code,temperature_2m_max,temperature_2m_min,sunrise,sunset"),
             URLQueryItem(name: "timezone", value: "auto"),
             URLQueryItem(name: "forecast_days", value: "5"),
             URLQueryItem(name: "temperature_unit", value: unit.rawValue),
@@ -118,8 +130,11 @@ public enum OpenMeteo {
             let weather_code: [Int?]
             let temperature_2m_max: [Double?]
             let temperature_2m_min: [Double?]
+            let sunrise: [String?]?
+            let sunset: [String?]?
         }
         let timezone: String?
+        let utc_offset_seconds: Int?
         let current: Current
         let daily: Daily
     }
@@ -142,7 +157,9 @@ public enum OpenMeteo {
             // Days with a missing value are skipped rather than failing the forecast.
             guard let date = fmt.date(from: r.daily.time[i] + " 12:00"), let high = r.daily.temperature_2m_max[i],
                   let low = r.daily.temperature_2m_min[i], let code = r.daily.weather_code[i] else { continue }
-            days.append(DailyForecast(date: date, high: high, low: low, code: code))
+            days.append(DailyForecast(date: date, high: high, low: low, code: code,
+                                      sunrise: localTime(r.daily.sunrise, i, offset: r.utc_offset_seconds),
+                                      sunset: localTime(r.daily.sunset, i, offset: r.utc_offset_seconds)))
         }
         guard let today = days.first else { throw WeatherError.badResponse }
 
@@ -160,6 +177,17 @@ public enum OpenMeteo {
             unit: unit,
             fetchedAt: now
         )
+    }
+
+    /// Open-Meteo sends sunrise/sunset as the location's wall-clock time ("2026-11-27T07:39") plus
+    /// the location's UTC offset; turn that into an absolute date.
+    static func localTime(_ values: [String?]?, _ index: Int, offset: Int?) -> Date? {
+        guard let values, values.indices.contains(index), let text = values[index], let offset else { return nil }
+        let fmt = DateFormatter()
+        fmt.locale = Locale(identifier: "en_US_POSIX")
+        fmt.dateFormat = "yyyy-MM-dd'T'HH:mm"
+        fmt.timeZone = TimeZone(secondsFromGMT: 0)
+        return fmt.date(from: text).map { $0.addingTimeInterval(-Double(offset)) }
     }
 
     private struct GeocodeResponse: Decodable {

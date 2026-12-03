@@ -285,13 +285,14 @@ enum Snapshot {
             let size = CGSize(width: 1470, height: 956)
             let wallpaper = screen.flatMap { NSWorkspace.shared.desktopImageURL(for: $0) }.flatMap(WallpaperThumbnails.load)
 
-            @MainActor func lockComposite(_ name: String, wallpaper: NSImage?) {
+            @MainActor func lockComposite(_ name: String, wallpaper: NSImage?, preview: Bool = false) {
                 let view = ZStack(alignment: .topLeading) {
                     WallpaperBackground(image: wallpaper, size: size)
                     FakeSystemLockScreen(size: size)
                     PlacedStrip(screenKey: key).frame(width: size.width, height: size.height)
                 }
                 .frame(width: size.width, height: size.height)
+                .environment(\.isWidgetPreview, preview)
                 write(view, to: dir.appendingPathComponent(name))
             }
 
@@ -324,6 +325,31 @@ enum Snapshot {
             settings.config = base
             settings.config.glyphTheme = .black
             lockComposite("lock-black-glyphs.png", wallpaper: nil)
+
+            // Info strip: text line (default) and gauges with every item, tinted and monochrome.
+            settings.config = base
+            strip("strip-info-text.png")
+            settings.config.infoStripStyle = .gauges
+            settings.config.infoStripItems = settings.config.infoStripItems.map { var e = $0; e.enabled = true; return e }
+            strip("strip-info-gauges.png")
+            settings.config.infoStripTinted = false
+            strip("strip-info-gauges-mono.png")
+
+            // Player, compact and large (preview placeholder when nothing plays).
+            @MainActor func player(_ name: String) {
+                let view = LockPlayerSection(screenKey: key)
+                    .fixedSize()
+                    .background(LinearGradient(colors: [Color(red: 0.10, green: 0.13, blue: 0.30), Color(red: 0.42, green: 0.22, blue: 0.45)],
+                                               startPoint: .leading, endPoint: .trailing))
+                    .environment(\.isWidgetPreview, true)
+                write(view, to: dir.appendingPathComponent(name))
+            }
+            settings.config = base
+            player("player-compact.png")
+            settings.config.lockPlayerOpensLarge = true
+            player("player-large.png")
+            settings.config.playerPlacement = ScreenPlacement(x: 0.5, y: 0.36)
+            lockComposite("lock-player-overlap.png", wallpaper: nil, preview: true)
 
             let summary = """
             mac: \(store.mac.map { "\($0.level)% charging=\($0.isCharging) plugged=\($0.isPluggedIn)" } ?? "none")
