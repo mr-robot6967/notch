@@ -171,10 +171,18 @@ struct NotchShape: Shape {
         let f = min(flare, rect.width / 4, rect.height / 2)
         p.move(to: CGPoint(x: rect.minX - f, y: rect.minY))
         p.addQuadCurve(to: CGPoint(x: rect.minX, y: rect.minY + f), control: CGPoint(x: rect.minX, y: rect.minY))
-        p.addLine(to: CGPoint(x: rect.minX, y: rect.maxY - r))
-        p.addQuadCurve(to: CGPoint(x: rect.minX + r, y: rect.maxY), control: CGPoint(x: rect.minX, y: rect.maxY))
-        p.addLine(to: CGPoint(x: rect.maxX - r, y: rect.maxY))
-        p.addQuadCurve(to: CGPoint(x: rect.maxX, y: rect.maxY - r), control: CGPoint(x: rect.maxX, y: rect.maxY))
+        // Continuous ("squircle") bottom corners like Apple's own rounded shapes: the curve starts
+        // further along each edge and eases in, so there's no visible point where the rounding begins.
+        let e = min(r * 1.28, rect.height - f, rect.width / 2)   // how far along each edge the curve runs
+        let k = e * 0.36                                          // handle length: lower = rounder
+        p.addLine(to: CGPoint(x: rect.minX, y: rect.maxY - e))
+        p.addCurve(to: CGPoint(x: rect.minX + e, y: rect.maxY),
+                   control1: CGPoint(x: rect.minX, y: rect.maxY - k),
+                   control2: CGPoint(x: rect.minX + k, y: rect.maxY))
+        p.addLine(to: CGPoint(x: rect.maxX - e, y: rect.maxY))
+        p.addCurve(to: CGPoint(x: rect.maxX, y: rect.maxY - e),
+                   control1: CGPoint(x: rect.maxX - k, y: rect.maxY),
+                   control2: CGPoint(x: rect.maxX, y: rect.maxY - k))
         p.addLine(to: CGPoint(x: rect.maxX, y: rect.minY + f))
         p.addQuadCurve(to: CGPoint(x: rect.maxX + f, y: rect.minY), control: CGPoint(x: rect.maxX, y: rect.minY))
         p.closeSubpath()

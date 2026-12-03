@@ -54,10 +54,10 @@ enum IslandMotion {
 enum IslandCorners {
     struct Radii: Equatable { var bottom: CGFloat; var flare: CGFloat }
 
-    static let closed = Radii(bottom: 14, flare: 6)
+    static let closed = Radii(bottom: 12, flare: 6)
     /// Tall transient cards (song peek, notification banner).
     static let peek = Radii(bottom: 28, flare: 12)
-    static let expanded = Radii(bottom: 24, flare: 19)
+    static let expanded = Radii(bottom: 35, flare: 19)
 
     static func radii(expanded isExpanded: Bool, peek isPeek: Bool, scale: CGFloat) -> Radii {
         let r = isExpanded ? expanded : (isPeek ? peek : closed)
