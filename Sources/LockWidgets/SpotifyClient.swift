@@ -143,7 +143,7 @@ final class SpotifyClient: ObservableObject {
 
     func start() {
         DispatchQueue.global(qos: .userInitiated).async {
-            let hasToken = Self.loadRefreshToken() != nil
+            let hasToken = Self.loadRefreshToken() != nil || Self.refreshTokenFileExists()
             DispatchQueue.main.async {
                 MainActor.assumeIsolated {
                     let client = SpotifyClient.shared
@@ -349,6 +349,28 @@ final class SpotifyClient: ObservableObject {
     /// token could see the second rejected and wrongly sign the user out.
     private var refreshTask: Task<Bool, Never>?
 
+    private var unlockObserver: NSObjectProtocol?
+    /// One-shot: when the screen unlocks, refresh the token again.
+    private func retryAfterUnlock() {
+        guard unlockObserver == nil else { return }
+        unlockObserver = DistributedNotificationCenter.default().addObserver(
+            forName: NSNotification.Name("com.apple.screenIsUnlocked"), object: nil, queue: .main) { _ in
+            MainActor.assumeIsolated {
+                let client = SpotifyClient.shared
+                if let observer = client.unlockObserver {
+                    DistributedNotificationCenter.default().removeObserver(observer)
+                    client.unlockObserver = nil
+                }
+                Task {
+                    if await client.refreshAccessToken() {
+                        client.status = "Connected"
+                        _ = await client.refreshTrackState()
+                    }
+                }
+            }
+        }
+    }
+
     private func refreshAccessToken() async -> Bool {
         if let running = refreshTask { return await running.value }
         let task = Task { await self.performTokenRefresh() }
@@ -360,7 +382,19 @@ final class SpotifyClient: ObservableObject {
 
     private func performTokenRefresh() async -> Bool {
         let refresh = await Task.detached(priority: .userInitiated) { Self.loadRefreshToken() }.value
-        guard let refresh else { connected = false; spotifyLog.error("Spotify: no refresh token"); return false }
+        guard let refresh else {
+            let saved = await Task.detached(priority: .userInitiated) { Self.refreshTokenFileExists() }.value
+            if saved {
+                // Saved but unreadable (locked Mac): stay connected and try again once unlocked.
+                spotifyLog.notice("Spotify: refresh token not readable yet — retrying after unlock")
+                status = "Waiting for unlock"
+                retryAfterUnlock()
+            } else {
+                connected = false
+                spotifyLog.error("Spotify: no refresh token")
+            }
+            return false
+        }
         let clientID = AppSettings.shared.config.spotifyClientID.trimmingCharacters(in: .whitespaces)
         let (token, code) = await tokenRequestWithStatus(["grant_type": "refresh_token", "refresh_token": refresh, "client_id": clientID])
         spotifyLog.notice("Spotify: token refresh → \(code)")
@@ -737,13 +771,27 @@ final class SpotifyClient: ObservableObject {
 
     nonisolated private static func saveRefreshToken(_ token: String) {
         let url = tokenURL
-        try? Data(token.utf8).write(to: url, options: [.atomic, .completeFileProtection])
+        // "Until first user authentication": still protected before the first unlock after boot, but
+        // readable while the screen is locked. ".complete" made it unreadable whenever the Mac was
+        // locked, so a token refresh during a locked session looked like "signed out" and dropped
+        // the Spotify connection.
+        try? Data(token.utf8).write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
         try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+    }
+
+    /// The token file exists (even if it can't be read right now, e.g. data protection while locked).
+    nonisolated private static func refreshTokenFileExists() -> Bool {
+        FileManager.default.fileExists(atPath: tokenURL.path)
     }
 
     nonisolated private static func loadRefreshToken() -> String? {
         guard let data = try? Data(contentsOf: tokenURL), let token = String(data: data, encoding: .utf8),
               !token.isEmpty else { return nil }
+        // Files saved by older versions used ".complete" protection; move them to the new class.
+        if let values = try? tokenURL.resourceValues(forKeys: [.fileProtectionKey]),
+           values.fileProtection == .complete {
+            saveRefreshToken(token)
+        }
         return token
     }
 
