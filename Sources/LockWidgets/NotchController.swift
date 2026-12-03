@@ -937,6 +937,11 @@ final class NotchController {
                       self.settings.config.notchHideInMissionControl else { return }
                 self.ensureDockObserver()
                 var open = Self.missionControlIsOpen()
+                // Dock stacks (e.g. Downloads) also put up a full-screen layer-20 Dock window, so the
+                // window alone can't tell them from Mission Control. When the Dock's own accessibility
+                // events are available they decide when Mission Control opens; the window check only
+                // keeps it hidden until that window has gone (never starts a hide by itself).
+                if self.dockObserver != nil { open = open && self.missionControlOpen }
                 // The Dock keeps its window through the closing zoom; once it has said "exit", the
                 // island comes back straight away instead of waiting for that window to go.
                 if open, let exit = self.exposeExitAt, Date().timeIntervalSince(exit) < 1.0 { open = false }
