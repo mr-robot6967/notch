@@ -183,7 +183,7 @@ struct WhatsNewView: View {
             VStack(spacing: 10) {
                 Text("Notch was updated to \(model.version).")
                     .foregroundStyle(.secondary)
-                Button("View release notes on GitHub") { NSWorkspace.shared.open(model.releaseURL) }
+                Button("View Release Notes on GitHub") { NSWorkspace.shared.open(model.releaseURL) }
                     .buttonStyle(.link)
             }
             .padding(.top, 8)

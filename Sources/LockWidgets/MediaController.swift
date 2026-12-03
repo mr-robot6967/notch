@@ -778,3 +778,14 @@ final class MediaController: ObservableObject {
         helper?.terminate()
     }
 }
+
+#if DEBUG
+extension MediaController {
+    /// Snapshot renders only: a sample song without any player running.
+    func injectSnapshotSong(_ info: NowPlayingInfo?, artwork: NSImage?, color: Color) {
+        self.info = info
+        self.artwork = artwork
+        self.artworkColor = color
+    }
+}
+#endif

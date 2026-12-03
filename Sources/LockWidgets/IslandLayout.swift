@@ -5,8 +5,8 @@ import SwiftUI
 
 /// The island's springs. The shell (size, both corner radii, padding) is always changed in ONE
 /// transaction, so a single spring moves the whole silhouette; content choreographs around it.
-/// The large surface never overshoots (critically damped); only small deltas (the hover swell)
-/// get a little bounce. Reduce Motion turns every shell move into a short ease-out.
+/// Big moves settle with little or no overshoot (closing is critically damped); only small deltas
+/// (the hover swell) get a little bounce. Reduce Motion turns every shell move into a short ease-out.
 enum IslandMotion {
     /// Global multiplier for the shell springs (1 = as designed; 2 = twice as fast).
     static let speed: Double = 1.0
@@ -17,9 +17,9 @@ enum IslandMotion {
         reduceMotion ? .easeOut(duration: 0.15) : animation.speed(speed)
     }
 
-    /// Opening: response 0.42 s, damping 1.0 (no wobble; ~95 % there in 0.32 s).
+    /// Opening: response 0.30 s, damping 0.86 (fast, a hint of settle; ~95 % there in about 0.25 s).
     static var open: Animation { shell(.spring(response: 0.30, dampingFraction: 0.86)) }
-    /// Closing: a touch slower than opening (0.45 s, damping 1.0), easier to follow as it retreats.
+    /// Closing: response 0.28 s, damping 1.0 (critically damped, so the retreat never overshoots).
     static var close: Animation { shell(.spring(response: 0.28, dampingFraction: 1.0)) }
     /// Compact activity changes (wings appear / resize / swap): almost no overshoot.
     static var activity: Animation { shell(.spring(response: 0.28, dampingFraction: 0.86)) }
@@ -73,9 +73,10 @@ enum IslandCorners {
 /// fixed point sizes the views draw with (widest digits for numbers), so nothing jitters or clips.
 @MainActor
 enum Wing {
-    /// Outer padding of the left and right content (matches CompactActivity).
-    static let leadingInset: CGFloat = 9
-    static let trailingInset: CGFloat = 11
+    /// Outer padding of the left and right content (matches CompactActivity). Equal on both ends,
+    /// like the Dynamic Island.
+    static let leadingInset: CGFloat = 10
+    static let trailingInset: CGFloat = 10
     /// Clearance between a wing's content and the notch.
     static let gap: CGFloat = 8
     /// The square box a glyph or the artwork thumbnail sits in.
@@ -94,9 +95,12 @@ enum Wing {
         max(leadingInset + left, trailingInset + right) + gap
     }
 
-    /// Width of `text` as drawn in the island (system font, optionally rounded / monospaced digits).
-    static func text(_ text: String, size: CGFloat = 12, weight: NSFont.Weight = .semibold,
-                     rounded: Bool = true, digits: Bool = false) -> CGFloat {
+    /// Point size of compact-activity text (SF Pro, semibold).
+    nonisolated static let fontSize: CGFloat = 13
+
+    /// Width of `text` as drawn in the island (SF Pro, optionally rounded / monospaced digits).
+    static func text(_ text: String, size: CGFloat = Wing.fontSize, weight: NSFont.Weight = .semibold,
+                     rounded: Bool = false, digits: Bool = false) -> CGFloat {
         let key = "\(size)|\(weight.rawValue)|\(rounded)|\(digits)|\(text)"
         if let cached = cache[key] { return cached }
         var font = digits ? NSFont.monospacedDigitSystemFont(ofSize: size, weight: weight)

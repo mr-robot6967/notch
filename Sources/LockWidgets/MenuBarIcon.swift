@@ -5,11 +5,15 @@ import AppKit
 enum MenuBarIcon {
     static func make(size: CGFloat = 18) -> NSImage {
         let width = size * 1.45
-        let image = NSImage(size: NSSize(width: width, height: size), flipped: false) { rect in
-            let pillHeight = size * 0.62
-            let pill = NSRect(x: rect.minX + 0.75, y: rect.midY - pillHeight / 2, width: rect.width - 1.5, height: pillHeight)
-            let path = NSBezierPath(roundedRect: pill, xRadius: pillHeight / 2, yRadius: pillHeight / 2)
-            path.lineWidth = 1.5
+        let image = NSImage(size: NSSize(width: width.rounded(), height: size), flipped: false) { rect in
+            // The pill's outer edge sits on whole points (1 pt in from the sides); the 1.25 pt stroke
+            // (close to SF Symbols' regular weight at 2x) is drawn inside it.
+            let stroke: CGFloat = 1.25
+            let pillHeight = (size * 0.62).rounded()
+            let outer = NSRect(x: rect.minX + 1, y: (rect.midY - pillHeight / 2).rounded(), width: rect.width - 2, height: pillHeight)
+            let pill = outer.insetBy(dx: stroke / 2, dy: stroke / 2)
+            let path = NSBezierPath(roundedRect: pill, xRadius: pill.height / 2, yRadius: pill.height / 2)
+            path.lineWidth = stroke
             NSColor.black.setStroke()
             path.stroke()
 

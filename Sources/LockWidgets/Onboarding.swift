@@ -104,8 +104,11 @@ private final class OnboardingState: ObservableObject {
 private struct OnboardingView: View {
     let notch: CGSize
     let onFinish: () -> Void
+    /// Snapshot renders: open straight on this step, fully shown.
+    var snapshotStep: Int? = nil
     @StateObject private var state = OnboardingState()
     @EnvironmentObject private var settings: AppSettings
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private let greetings = ["hello", "bonjour", "hola", "こんにちは", "नमस्ते", "నమస్కారం", "வணக்கம்", "নমস্কার", "नमस्कार", "ನಮಸ್ಕಾರ", "നമസ്കാരം", "નમસ્તે", "ਸਤ ਸ੍ਰੀ ਅਕਾਲ", "hello"]
 
@@ -151,27 +154,41 @@ private struct OnboardingView: View {
         }
         .frame(width: panel.width + 80, height: panel.height + 40, alignment: .top)
         .preferredColorScheme(.dark)
-        .onAppear { enter() }
+        .onAppear {
+            if let step = snapshotStep {
+                state.phase = 3; state.contentVisible = true; state.showWelcome = true; state.reveal = 1; state.step = step
+                return
+            }
+            enter()
+        }
     }
 
 
-    /// notch → squeeze and drop → droplet → widen into the panel (springs throughout) → content.
+    /// notch → squeeze and drop → droplet → widen into the panel → content. Reduce Motion: the
+    /// panel simply fades in at its final size.
     private func enter() {
         func after(_ t: Double, _ work: @escaping () -> Void) { DispatchQueue.main.asyncAfter(deadline: .now() + t, execute: work) }
+        if reduceMotion {
+            after(0.1) {
+                withAnimation(.easeOut(duration: 0.2)) { state.phase = 3; state.contentVisible = true }
+            }
+            after(0.35) { runGreeting() }
+            return
+        }
         after(0.2) {
-            withAnimation(.spring(response: 0.32, dampingFraction: 0.7)) { state.phase = 1 }
+            withAnimation(.snappy(duration: 0.3)) { state.phase = 1 }
             Haptics.play(.levelChange)
         }
         after(0.42) {
             withAnimation(.easeIn(duration: 0.12)) { state.rim = 1 }
-            withAnimation(.spring(response: 0.38, dampingFraction: 0.68)) { state.phase = 2 }
+            withAnimation(.snappy(duration: 0.35)) { state.phase = 2 }
         }
         after(0.72) {
-            withAnimation(.spring(response: 0.6, dampingFraction: 0.76)) { state.phase = 3 }
+            withAnimation(.smooth(duration: 0.45)) { state.phase = 3 }
             withAnimation(.easeOut(duration: 0.35).delay(0.1)) { state.rim = 0 }
         }
         after(1.15) {
-            withAnimation(.spring(response: 0.5, dampingFraction: 0.85)) { state.contentVisible = true }
+            withAnimation(.smooth(duration: 0.45)) { state.contentVisible = true }
             Haptics.play(.generic)
         }
         after(1.45) { runGreeting() }
@@ -182,6 +199,11 @@ private struct OnboardingView: View {
     private func finish() {
         func after(_ t: Double, _ work: @escaping () -> Void) { DispatchQueue.main.asyncAfter(deadline: .now() + t, execute: work) }
         withAnimation(.easeIn(duration: 0.14)) { state.contentVisible = false }
+        if reduceMotion {
+            after(0.1) { withAnimation(.easeOut(duration: 0.2)) { state.islandOpacity = 0 } }
+            after(0.32) { onFinish() }
+            return
+        }
         after(0.06) { withAnimation(.spring(response: 0.34, dampingFraction: 0.9)) { state.phase = 4 } }
         after(0.34) { withAnimation(.spring(response: 0.32, dampingFraction: 1.0)) { state.phase = 0 } }
         after(0.66) { withAnimation(.easeOut(duration: 0.15)) { state.islandOpacity = 0 } }
@@ -199,8 +221,10 @@ private struct OnboardingView: View {
             default: done.transition(.push(from: .trailing))
             }
         }
-        .animation(.spring(response: 0.5, dampingFraction: 0.86), value: state.step)
+        .animation(reduceMotion ? .easeInOut(duration: 0.2) : .smooth(duration: 0.45), value: state.step)
     }
+
+
 
     // MARK: Hello
 
@@ -209,7 +233,7 @@ private struct OnboardingView: View {
             Spacer(minLength: 56)
             // Written in left to right; a fixed frame that scales long words down, so nothing clips.
             Text(greetings[state.greeting])
-                .font(.custom("SnellRoundhand-Bold", size: 68))
+                .font(Self.greetingFont)
                 .lineLimit(1)
                 .minimumScaleFactor(0.5)
                 .padding(.horizontal, 12)
@@ -236,9 +260,23 @@ private struct OnboardingView: View {
                 // step 0 blank (no title, hidden button) when coming Back to it.
                 .disabled(!state.showWelcome)
                 .opacity(state.showWelcome ? 1 : 0)
-                .padding(.bottom, 28)
+            // Leaves the welcome (Settings › General › Show Welcome brings it back); Esc too.
+            // The other steps have it next to Back.
+            Button("Set Up Later") { finish() }
+                .buttonStyle(.link)
+                .keyboardShortcut(.cancelAction)
+                .disabled(!state.showWelcome)
+                .opacity(state.showWelcome ? 1 : 0)
+                .padding(.top, 12)
+                .padding(.bottom, 22)
         }
         .frame(maxWidth: .infinity)
+    }
+
+    /// Snell Roundhand ships with macOS; if it's ever missing, a light system font instead.
+    private static var greetingFont: Font {
+        NSFont(name: "SnellRoundhand-Bold", size: 68) != nil
+            ? .custom("SnellRoundhand-Bold", size: 68) : .system(size: 48, weight: .light)
     }
 
     private func runGreeting() {
@@ -267,7 +305,7 @@ private struct OnboardingView: View {
     private var presets: some View {
         StepLayout(symbol: "wand.and.stars", title: "Pick a starting point",
                    subtitle: "Fine-tune it next, or any time in Settings.",
-                   back: { state.step = 0 }, next: { state.step = 2 }) {
+                   back: { state.step = 0 }, next: { state.step = 2 }, later: finish) {
             LazyVGrid(columns: [GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10)], spacing: 10) {
                 ForEach(SettingsPreset.allCases) { preset in
                     PresetCard(preset: preset, selected: state.preset == preset) { choose(preset) }
@@ -284,7 +322,7 @@ private struct OnboardingView: View {
 
     private func choose(_ preset: SettingsPreset) {
         guard let base = state.presetBase else { return }
-        withAnimation(.spring(response: 0.3, dampingFraction: 0.85)) { state.preset = preset }
+        withAnimation(.snappy(duration: 0.25)) { state.preset = preset }
         settings.config.features = preset.apply(to: base)
         Haptics.play(.alignment)
     }
@@ -294,9 +332,9 @@ private struct OnboardingView: View {
     private var features: some View {
         StepLayout(symbol: "sparkles", title: "Choose your features",
                    subtitle: "You can change these any time in Settings.",
-                   back: { state.step = 1 }, next: { state.step = 3 }) {
+                   back: { state.step = 1 }, next: { state.step = 3 }, later: finish) {
             GroupedList {
-                FeatureRow(symbol: "capsule.tophalf.filled", color: Color(white: 0.25), title: "Island",
+                FeatureRow(symbol: "capsule.tophalf.filled", color: .gray, title: "Island",
                            detail: "Music, activities and controls at the notch", isOn: $settings.config.notchEnabled)
                 FeatureRow(symbol: "lock.fill", color: .indigo, title: "Lock Screen Widgets",
                            detail: "Weather, air quality, batteries and music", isOn: $settings.config.lockScreenWidgets)
@@ -318,7 +356,7 @@ private struct OnboardingView: View {
         let rows = permissionRows(settings.config)
         return StepLayout(symbol: "hand.raised.fill", title: "Permissions",
                           subtitle: "Only what your features need. Nothing leaves your Mac.",
-                          back: { state.step = 2 }, next: { state.step = state.wantsSpotify ? 4 : 5 }) {
+                          back: { state.step = 2 }, next: { state.step = state.wantsSpotify ? 4 : 5 }, later: finish) {
             if rows.isEmpty {
                 Text("Nothing to allow for the features you chose.")
                     .font(.system(size: 13)).foregroundStyle(.secondary).frame(maxWidth: .infinity).padding(.top, 20)
@@ -387,7 +425,7 @@ private struct OnboardingView: View {
                        let id = state.spotifyDraft.trimmingCharacters(in: .whitespacesAndNewlines)
                        if !id.isEmpty { settings.config.spotifyClientID = id }
                        state.step = 5
-                   }) {
+                   }, later: finish) {
             SpotifySetupCard(draft: $state.spotifyDraft)
         }
     }
@@ -421,13 +459,15 @@ private struct OnboardingView: View {
     }
 }
 
-/// Centred header, a scrolling body and Back / Continue, laid out like Apple's setup screens.
+/// Centred header, a scrolling body, "Set Up Later" on the left and Back / Continue on the right,
+/// laid out like Apple's setup screens.
 private struct StepLayout<Content: View>: View {
     let symbol: String
     let title: String
     let subtitle: String
     let back: () -> Void
     let next: () -> Void
+    let later: () -> Void
     @ViewBuilder var content: Content
 
     var body: some View {
@@ -439,14 +479,18 @@ private struct StepLayout<Content: View>: View {
                 .multilineTextAlignment(.center).padding(.top, 4).padding(.horizontal, 40)
             ScrollView(showsIndicators: false) { content.padding(.horizontal, 32).padding(.vertical, 18) }
             HStack(spacing: 10) {
-                Button(action: back) { Text("Back").frame(width: 90) }
+                Button("Set Up Later", action: later)
+                    .buttonStyle(.link)
+                Spacer()
+                Button(action: back) { Text("Back").frame(width: 80) }
                     .controlSize(.large)
                     .keyboardShortcut(.cancelAction)
-                Button(action: next) { Text("Continue").frame(width: 140) }
+                Button(action: next) { Text("Continue").frame(width: 110) }
                     .buttonStyle(.borderedProminent)
                     .controlSize(.large)
                     .keyboardShortcut(.defaultAction)
             }
+            .padding(.horizontal, 40)
             .padding(.bottom, 26)
         }
     }
@@ -492,7 +536,7 @@ private struct FeatureRow: View {
                     Text(detail).font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(1)
                 }
                 Spacer(minLength: 8)
-                Toggle("", isOn: $isOn).toggleStyle(.switch).labelsHidden().controlSize(.small)
+                Toggle(title, isOn: $isOn).toggleStyle(.switch).labelsHidden().controlSize(.small)
             }
             .padding(.horizontal, 12).padding(.vertical, 9)
             if !last { RowDivider() }
@@ -507,7 +551,7 @@ private struct PresetCard: View {
 
     private var color: Color {
         switch preset {
-        case .minimal: return Color(white: 0.35)
+        case .minimal: return .gray
         case .musicLover: return .pink
         case .everything: return .blue
         case .custom: return .orange
@@ -570,7 +614,7 @@ private struct PermissionRow: View {
                 }
             }
             .padding(.horizontal, 12).padding(.vertical, 9)
-            .animation(.spring(response: 0.3, dampingFraction: 0.7), value: granted)
+            .animation(.snappy(duration: 0.25), value: granted)
             if !last { RowDivider() }
         }
     }
@@ -656,3 +700,17 @@ private struct SetupRow<Accessory: View>: View {
         }
     }
 }
+
+#if DEBUG
+/// Snapshot renders only: the welcome window's content on one step.
+@MainActor
+enum OnboardingSnapshot {
+    static func view(step: Int) -> some View {
+        OnboardingView(notch: CGSize(width: 185, height: 37.5), onFinish: {}, snapshotStep: step)
+            .environmentObject(AppSettings.shared)
+    }
+    static var size: CGSize {
+        CGSize(width: OnboardingController.panelSize.width + 80, height: OnboardingController.panelSize.height + 40)
+    }
+}
+#endif

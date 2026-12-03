@@ -15,6 +15,12 @@ struct NotchRootView: View {
     @ObservedObject private var link = NotchLinkManager.shared
     /// Shared by the closed and the open island, so the album art morphs between them.
     @Namespace private var island
+    @Environment(\.colorSchemeContrast) private var contrast
+
+    /// The thin edge: on when asked for in Settings, and always with Increase Contrast.
+    private var outlineOpacity: Double {
+        contrast == .increased ? 0.35 : (settings.config.contrastOutline ? 0.18 : 0)
+    }
 
     var body: some View {
         let size = controller.islandSize()
@@ -33,7 +39,7 @@ struct NotchRootView: View {
             ZStack(alignment: .top) {
                 shape
                     .fill(Color.black)
-                    .overlay(shape.stroke(Color.white.opacity(settings.config.contrastOutline ? 0.18 : 0), lineWidth: 1))
+                    .overlay(shape.stroke(Color.white.opacity(outlineOpacity), lineWidth: 1))
                 // One artwork for both states: it follows whichever slot is on screen (the closed
                 // wing's thumbnail or the open player's), so opening morphs the thumbnail into place
                 // and closing shrinks it back, carried by the same spring as the shell.
@@ -52,8 +58,8 @@ struct NotchRootView: View {
                         .frame(width: size.width / k, height: size.height / k)
                         .scaleEffect(k, anchor: .top)
                         .frame(width: size.width, height: size.height, alignment: .top)
-                        // Shell first, content second: it resolves out of a blur just after the
-                        // island starts growing, and is gone before it has finished collapsing.
+                        // Shell first, content second: it fades in just after the island starts
+                        // growing, and is gone before it has finished collapsing.
                         .transition(.asymmetric(
                             insertion: .modifier(active: SoftAppear(progress: 0, scale: 0.97), identity: SoftAppear(progress: 1, scale: 0.97))
                                 .animation(IslandMotion.contentIn),
@@ -254,6 +260,8 @@ struct WaveformBars: View {
             }
             .frame(width: width, height: maxHeight)
         }
+        // Decoration: the playing state is already spoken by the play/pause control.
+        .accessibilityHidden(true)
         .onAppear { AudioLevels.shared.waveformAppeared() }
         .onDisappear { AudioLevels.shared.waveformDisappeared() }
     }
@@ -404,30 +412,110 @@ private struct ArtworkFace: View {
     }
 }
 
-/// Wraps the artwork so it does a 3D card flip whenever the track (or its art) changes.
+/// Wraps the artwork so it does a 3D card flip when the SONG changes.
+///
+/// The flip is driven by state, not by an insertion/removal transition: the artwork view is
+/// removed and re-inserted whenever the island's content changes (pausing, the song-change peek),
+/// and a transition replayed the flip on every re-insertion (two flips per skip, one on pause/play).
+/// Now a freshly shown artwork never flips; only a change of title|artist while it's on screen
+/// does, and changes arriving mid-flip are coalesced into that one flip.
 struct FlipContainer: View {
     let size: CGFloat
     let radius: CGFloat
     @ObservedObject private var media = MediaController.shared
     @EnvironmentObject private var settings: AppSettings
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @StateObject private var flip = FlipState()
+
+    /// Title|artist (or a constant with the flip turned off), so pause/play and seeks never flip.
+    private var key: String {
+        settings.config.artworkFlip ? "\(media.info?.title ?? "")|\(media.info?.artist ?? "")" : "art"
+    }
 
     var body: some View {
-        // Flip only when the song changes. Keying on the image object flipped on pause/resume and
-        // seeks (the same art is re-sent as a new image) and flipped twice when art arrived late.
-        let key = settings.config.artworkFlip
-            ? "\(media.info?.title ?? "")|\(media.info?.artist ?? "")"
-            : "art"
         ZStack {
-            ArtworkFace(size: size, radius: radius, image: media.artwork)
-                .id(key)
-                .transition(.asymmetric(
-                    insertion: .modifier(active: FlipModifier(angle: -90), identity: FlipModifier(angle: 0))
-                        .animation(.spring(response: 0.5, dampingFraction: 0.72).delay(0.2)),
-                    removal: .modifier(active: FlipModifier(angle: 90), identity: FlipModifier(angle: 0))
-                        .animation(.timingCurve(0.5, 0, 0.9, 0.5, duration: 0.2))))
+            ArtworkFace(size: size, radius: radius, image: flip.started ? flip.image : media.artwork)
+                .id(flip.imageID)
+                .transition(.opacity.animation(.easeInOut(duration: 0.18)))
+                .modifier(FlipModifier(angle: flip.angle))
         }
         .frame(width: size, height: size)
-        .animation(.default, value: key)
+        .onAppear { flip.start(key: key, image: media.artwork) }
+        .onChange(of: key) { _, newKey in flip.change(to: newKey, reduceMotion: reduceMotion) }
+        .onChange(of: media.artwork) { _, image in flip.artworkChanged(image) }
+    }
+}
+
+/// The face the flip shows and its angle. Only `change(to:)` ever turns it.
+@MainActor
+final class FlipState: ObservableObject {
+    @Published private(set) var image: NSImage?
+    /// Bumped when the picture is swapped without a flip, for a short cross-fade.
+    @Published private(set) var imageID = 0
+    @Published private(set) var angle: Double = 0
+    private(set) var started = false
+    private(set) var shownKey = ""
+    /// The key the current (or next) flip lands on.
+    private var targetKey = ""
+    private var flipping = false
+
+    /// A newly shown artwork: no animation at all.
+    func start(key: String, image: NSImage?) {
+        guard !started else { return }
+        started = true
+        shownKey = key
+        targetKey = key
+        self.image = image
+        angle = 0
+    }
+
+    /// The song changed: one flip to the newest key, however many changes arrive meanwhile.
+    func change(to key: String, reduceMotion: Bool) {
+        guard started else { return }
+        targetKey = key
+        guard key != shownKey, !flipping else { return }
+        if reduceMotion {
+            withAnimation(.easeInOut(duration: 0.2)) { swapFace() }
+            return
+        }
+        flipping = true
+        withAnimation(.easeIn(duration: 0.18)) { angle = 90 }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.18) { [weak self] in
+            guard let self else { return }
+            var t = Transaction(); t.disablesAnimations = true
+            withTransaction(t) {
+                self.swapFace(crossFade: false)
+                self.angle = -90
+            }
+            withAnimation(.snappy(duration: 0.3, extraBounce: 0)) { self.angle = 0 }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
+                guard let self else { return }
+                self.flipping = false
+                // A change that arrived while turning, and isn't on show yet: one more catch-up
+                // without a second flip (a quick cross-fade).
+                if self.targetKey != self.shownKey {
+                    withAnimation(.easeInOut(duration: 0.18)) { self.swapFace() }
+                }
+            }
+        }
+    }
+
+    /// New artwork for the song already shown (art arriving late, or re-sent on pause/resume):
+    /// a quick cross-fade, never a flip. During a flip the turn picks it up when it swaps faces.
+    func artworkChanged(_ newImage: NSImage?) {
+        guard started, !flipping, targetKey == shownKey, newImage !== image else { return }
+        withAnimation(.easeInOut(duration: 0.18)) {
+            image = newImage
+            imageID += 1
+        }
+    }
+
+    /// Shows the target song's art. Mid-flip (edge-on, invisible) it's swapped in place; otherwise
+    /// a new identity gives it a cross-fade.
+    private func swapFace(crossFade: Bool = true) {
+        shownKey = targetKey
+        image = MediaController.shared.artwork
+        if crossFade { imageID += 1 }
     }
 }
 
@@ -437,7 +525,6 @@ private struct FlipModifier: ViewModifier {
         content
             .rotation3DEffect(.degrees(angle), axis: (x: 0, y: 1, z: 0), perspective: 0.45)
             .scaleEffect(1 - 0.12 * abs(angle) / 90)
-            .shadow(color: .black.opacity(0.35 * abs(angle) / 90), radius: 6, x: angle > 0 ? -4 : 4)
             .opacity(abs(angle) >= 89 ? 0 : 1)
     }
 }
@@ -452,6 +539,9 @@ private struct MiniRing: View {
                         style: StrokeStyle(lineWidth: 2.5, lineCap: .round))
                 .rotationEffect(.degrees(-90))
         }
+        .accessibilityElement()
+        .accessibilityLabel("Battery")
+        .accessibilityValue("\(level)%")
     }
 }
 
@@ -465,13 +555,13 @@ func formatDuration(_ seconds: TimeInterval) -> String {
 
 /// Shared metrics for the Focus pop-up, so the island's width (NotchController) matches the label.
 enum FocusLabel {
-    static let font = Font.system(size: 12, weight: .semibold)
+    static let font = Font.system(size: Wing.fontSize, weight: .semibold)
     /// Longest name shown in full; longer custom names end in "…".
     static let maxNameWidth: CGFloat = 108
 
     /// Width of the name as drawn (capped at `maxNameWidth`).
     static func nameWidth(_ name: String) -> CGFloat {
-        let w = (name as NSString).size(withAttributes: [.font: NSFont.systemFont(ofSize: 12, weight: .semibold)]).width
+        let w = (name as NSString).size(withAttributes: [.font: NSFont.systemFont(ofSize: Wing.fontSize, weight: .semibold)]).width
         return min(maxNameWidth, ceil(w) + 1)
     }
 
@@ -542,13 +632,13 @@ private struct CompactActivity: View {
 
     var body: some View {
         HStack(spacing: 0) {
-            left.frame(maxWidth: .infinity, alignment: .leading).padding(.leading, 9)
+            left.frame(maxWidth: .infinity, alignment: .leading).padding(.leading, Wing.leadingInset)
             Color.clear.frame(width: notchWidth)
-            right.frame(maxWidth: .infinity, alignment: .trailing).padding(.trailing, 11)
+            right.frame(maxWidth: .infinity, alignment: .trailing).padding(.trailing, Wing.trailingInset)
         }
         .frame(height: height)
         .foregroundStyle(.white)
-        .font(.system(size: 12, weight: .semibold, design: .rounded))
+        .font(.system(size: Wing.fontSize, weight: .semibold))
     }
 
     @ViewBuilder private var left: some View {
@@ -568,7 +658,7 @@ private struct CompactActivity: View {
                 Image(systemName: device ?? HUDGlyph.symbol(brightness: kind == .brightness, muted: muted),
                       variableValue: device == nil ? HUDGlyph.variableValue(level: Double(level), muted: muted) : nil)
                     .symbolEffect(.bounce, value: muted)
-                Text(kind == .brightness ? "Display" : "Sound").font(.system(size: 12, weight: .semibold)).lineLimit(1).fixedSize()
+                Text(kind == .brightness ? "Display" : "Sound").font(.system(size: Wing.fontSize, weight: .semibold)).lineLimit(1).fixedSize()
             }
                 .font(.system(size: 13, weight: .semibold))
                 .contentTransition(.symbolEffect(.replace))
@@ -583,7 +673,7 @@ private struct CompactActivity: View {
             if settings.config.lockedIndicator == "icon" {
                 Image(systemName: "lock.fill").font(.system(size: height * 0.27, weight: .semibold)).foregroundStyle(.white.opacity(0.85))
             } else {
-                BreathingGlow(color: WidgetStore.shared.systemAccent).scaleEffect(0.75)
+                AccentDot(color: WidgetStore.shared.systemAccent)
             }
         case .transient(.unlocked):
             UnlockGlyph(size: height * 0.27)
@@ -624,7 +714,7 @@ private struct CompactActivity: View {
                 Image(systemName: w.symbol).symbolRenderingMode(.multicolor).font(.system(size: height * 0.34))
             }
         case .idleNotPlaying:
-            Image(systemName: "music.note").foregroundStyle(.white.opacity(0.45))
+            Image(systemName: "music.note").islandSecondary()
         default:
             EmptyView()
         }
@@ -658,7 +748,7 @@ private struct CompactActivity: View {
         case .device:
             if case .device(let name, _, let level) = model.transient {
                 HStack(spacing: 6) {
-                    Text(name).lineLimit(1).truncationMode(.tail).font(.system(size: 11, weight: .medium, design: .rounded))
+                    Text(name).lineLimit(1).truncationMode(.tail).font(.system(size: 11, weight: .medium))
                         .foregroundStyle(.white.opacity(0.7)).frame(maxWidth: Wing.nameCap)
                     if let level { MiniRing(level: level).frame(width: 17, height: 17) }
                 }
@@ -686,7 +776,7 @@ private struct CompactActivity: View {
             Text("\(level)%").monospacedDigit().foregroundStyle(.red).lineLimit(1).fixedSize()
         case .transient(.accessoryBattery(let name, _, let level)):
             HStack(spacing: 6) {
-                Text(name).lineLimit(1).truncationMode(.tail).font(.system(size: 11, weight: .medium, design: .rounded))
+                Text(name).lineLimit(1).truncationMode(.tail).font(.system(size: 11, weight: .medium))
                     .foregroundStyle(.white.opacity(0.7)).frame(maxWidth: Wing.nameCap, alignment: .trailing)
                 Text("\(level)%").monospacedDigit().foregroundStyle(level <= 10 ? .red : .orange).lineLimit(1).fixedSize()
             }
@@ -707,7 +797,7 @@ private struct CompactActivity: View {
                     .lineLimit(1).fixedSize() // one line, like every other compact activity
             }
         case .idleNotPlaying:
-            Text("Not playing").foregroundStyle(.white.opacity(0.55)).lineLimit(1).fixedSize()
+            Text("Not Playing").islandSecondary().lineLimit(1).fixedSize()
         case .transient(.unlocked):
             EmptyView()
         case .transient(.timerDone):
@@ -726,6 +816,7 @@ private struct ExpandedNotch: View {
     @EnvironmentObject private var model: NotchModel
     @EnvironmentObject private var settings: AppSettings
     @ObservedObject private var link = NotchLinkManager.shared
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         let pages = model.availablePages
@@ -746,19 +837,28 @@ private struct ExpandedNotch: View {
                 }
             }
             .id(link.offer == nil ? model.page.rawValue : "offer")
-            .transition(.asymmetric(insertion: .opacity.combined(with: .offset(y: 12)), removal: .opacity))
+            .transition(.asymmetric(insertion: reduceMotion ? .opacity : .opacity.combined(with: .offset(y: 12)), removal: .opacity))
             .frame(maxWidth: .infinity, maxHeight: .infinity)
 
             if pages.count > 1, settings.config.notchPageDots {
-                VStack(spacing: 5) {
+                // Each small dot sits in a 20 pt button, so it can be clicked and reached by
+                // VoiceOver; the column overhangs the padding so the dots stay where they were.
+                VStack(spacing: 0) {
                     ForEach(pages) { page in
-                        Capsule()
-                            .fill(Color.white.opacity(page == model.page ? 0.9 : 0.25))
-                            .frame(width: 4, height: page == model.page ? 12 : 4)
-                            .onTapGesture { model.choosePage(page) }
+                        let selected = page == model.page
+                        Button { model.choosePage(page) } label: {
+                            Capsule()
+                                .fill(Color.white.opacity(selected ? 0.9 : 0.3))
+                                .frame(width: 4, height: selected ? 12 : 4)
+                                .frame(width: 20, height: 20)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel(page.title)
+                        .accessibilityAddTraits(selected ? .isSelected : [])
                     }
                 }
-                .padding(.leading, 8)
+                .padding(.trailing, -8)
             }
         }
         .padding(.top, model.page == .nowPlaying && link.offer == nil ? 18 : notchHeight + 4)
@@ -778,9 +878,9 @@ private struct NowPlayingPage: View {
     var body: some View {
         if let info = media.info {
             VStack(spacing: 12) {
-                HStack(alignment: .center, spacing: 16.5) {
+                HStack(alignment: .center, spacing: 16) {
                     // Art + title: click to open the app that's playing.
-                    HStack(alignment: .center, spacing: 16.5) {
+                    HStack(alignment: .center, spacing: 16) {
                         ArtworkSlot(size: IslandArtwork.openSize, radius: IslandArtwork.openRadius)
                             .overlay(alignment: .bottomTrailing) {
                                 if settings.config.showSourceBadge, let icon = info.appIcon {
@@ -790,9 +890,9 @@ private struct NowPlayingPage: View {
                                 }
                             }
                         VStack(alignment: .leading, spacing: 1) {
-                            Text(info.displayTitle).font(.system(size: 14.5, weight: .semibold))
-                            Text(info.artist).font(.system(size: 14.5))
-                                .foregroundStyle(Color(red: 0.553, green: 0.553, blue: 0.569))
+                            Text(info.displayTitle).font(.system(size: 15, weight: .semibold))
+                            Text(info.artist).font(.system(size: 15))
+                                .foregroundStyle(.secondary)
                         }
                         .lineLimit(1)
                         .padding(.top, 14)
@@ -811,7 +911,7 @@ private struct NowPlayingPage: View {
                     HStack(spacing: 10) {
                         Text(formatDuration(position)).frame(width: 36, alignment: .leading)
                         GeometryReader { geo in
-                            Capsule().fill(Color(red: 0.169, green: 0.176, blue: 0.173))
+                            Capsule().fill(Color.white.opacity(0.18))
                                 .overlay(alignment: .leading) {
                                     Capsule().fill(media.artworkColor.opacity(0.8))
                                         .frame(width: info.duration > 0 ? geo.size.width * CGFloat(position / info.duration) : 0)
@@ -824,22 +924,26 @@ private struct NowPlayingPage: View {
                                 }
                         }
                         .frame(height: 6)
+                        .accessibilityElement()
+                        .accessibilityLabel("Playback position")
+                        .accessibilityValue(info.duration > 0
+                            ? "\(formatDuration(position)) of \(formatDuration(info.duration))" : "Live")
                         Text(info.duration > 0 ? "-" + formatDuration(info.duration - position) : "Live")
                             .frame(width: 40, alignment: .trailing)
                     }
-                    .font(.system(size: 11, weight: .medium, design: .rounded))
+                    .font(.system(size: 11, weight: .medium))
                     .monospacedDigit()
-                    .foregroundStyle(.white.opacity(0.5))
+                    .islandSecondary()
                 }
                 HStack {
                     leftControl(info)
                     Spacer()
-                    control("backward.fill", 20) { media.previous() }
+                    control("backward.fill", 20, label: "Previous") { media.previous() }
                     Spacer()
-                    control(info.isPlaying ? "pause.fill" : "play.fill", 26) { media.playPause() }
+                    control(info.isPlaying ? "pause.fill" : "play.fill", 26, label: info.isPlaying ? "Pause" : "Play") { media.playPause() }
                         .contentTransition(.symbolEffect(.replace))
                     Spacer()
-                    control("forward.fill", 20) { media.next() }
+                    control("forward.fill", 20, label: "Next") { media.next() }
                     Spacer()
                     Menu {
                         if spotify.connected, info.bundleIdentifier == "com.spotify.client" {
@@ -851,7 +955,7 @@ private struct NowPlayingPage: View {
                                         Label(device.name, systemImage: device.isActive ? "checkmark" : device.symbol)
                                     }
                                 }
-                                Button("Refresh devices") { Task { await spotify.loadDevices() } }
+                                Button("Refresh Devices") { Task { await spotify.loadDevices() } }
                             }
                             Section("This Mac's output") {
                                 ForEach(audio.outputs) { device in
@@ -877,15 +981,18 @@ private struct NowPlayingPage: View {
                     .menuStyle(.borderlessButton)
                     .menuIndicator(.hidden)
                     .fixedSize()
+                    .accessibilityLabel("Audio Output")
+                    .accessibilityValue(audio.current?.name ?? "")
+                    .help("Audio Output")
                 }
             }
         } else {
             HStack(spacing: 14) {
                 ArtworkSlot(size: IslandArtwork.openSize, radius: IslandArtwork.openRadius)
                 VStack(alignment: .leading, spacing: 3) {
-                    Text("Nothing playing").font(.system(size: 14, weight: .semibold, design: .rounded))
-                    Text("Spotify, Music, YouTube Music or any app").font(.system(size: 12, design: .rounded))
-                        .foregroundStyle(.white.opacity(0.5))
+                    Text("Not Playing").font(.system(size: 15, weight: .semibold))
+                    Text("Spotify, Music, YouTube Music or any app").font(.system(size: 13))
+                        .foregroundStyle(.secondary)
                 }
                 Spacer()
             }
@@ -928,7 +1035,7 @@ private struct NowPlayingPage: View {
             let likeLabel = music ? (liked ? "Unfavourite" : "Favourite")
                 : spotifyApp ? (liked ? "Remove from Liked Songs" : "Add to Liked Songs")
                 : youtube ? (liked ? "Remove like" : "Like") : "Like"
-            control(symbol, 16, dim: !liked, tint: tint) {
+            control(symbol, 16, label: likeLabel, dim: !liked, tint: tint) {
                 if info.canLike {
                     media.like()
                 } else {
@@ -938,16 +1045,18 @@ private struct NowPlayingPage: View {
             }
             .help(spotify.busyUntil != nil && spotifyApp ? "Spotify is busy — likes paused for a few minutes" : info.canLike ? likeLabel : (youtube ? (ytMusic.needsAppleEvents ?? "Open YouTube Music in the browser") : "Connect Spotify in Settings › Notifications & Apps to like songs"))
         } else if choice == "repeat" {
-            control(info.repeatMode == 2 ? "repeat.1" : "repeat", 16, dim: !info.repeatOn, tint: info.repeatOn ? media.artworkColor : nil) { media.toggleRepeat() }
+            control(info.repeatMode == 2 ? "repeat.1" : "repeat", 16, label: "Repeat", dim: !info.repeatOn, tint: info.repeatOn ? media.artworkColor : nil) { media.toggleRepeat() }
+                .accessibilityValue(info.repeatMode == 2 ? "One" : (info.repeatOn ? "On" : "Off"))
         } else if choice == "none" {
             Color.clear.frame(width: 38, height: 34)
         } else {
-            control("shuffle", 16, dim: !info.shuffleOn, tint: info.shuffleOn ? media.artworkColor : nil) { media.toggleShuffle() }
+            control("shuffle", 16, label: "Shuffle", dim: !info.shuffleOn, tint: info.shuffleOn ? media.artworkColor : nil) { media.toggleShuffle() }
+                .accessibilityValue(info.shuffleOn ? "On" : "Off")
         }
     }
 
-    private func control(_ symbol: String, _ size: CGFloat, dim: Bool = false, tint: Color? = nil, action: @escaping () -> Void) -> some View {
-        MediaButton(symbol: symbol, size: size, tint: tint ?? .white.opacity(dim ? 0.55 : 1), haptics: settings.config.notchHaptics, action: action)
+    private func control(_ symbol: String, _ size: CGFloat, label: String, dim: Bool = false, tint: Color? = nil, action: @escaping () -> Void) -> some View {
+        MediaButton(symbol: symbol, size: size, label: label, tint: tint ?? .white.opacity(dim ? 0.55 : 1), haptics: settings.config.notchHaptics, action: action)
     }
 }
 
@@ -982,19 +1091,22 @@ private struct WidgetsPage: View {
                                 MiniRing(level: d.level).frame(width: 24, height: 24)
                                 Image(systemName: d.kind.symbol).font(.system(size: 10, weight: .semibold))
                             }
-                            Text("\(d.level)%").font(.system(size: 11, weight: .semibold, design: .rounded)).monospacedDigit()
+                            Text("\(d.level)%").font(.system(size: 11, weight: .semibold)).monospacedDigit()
                         }
                         .help(d.displayName)
+                        .accessibilityElement(children: .ignore)
+                        .accessibilityLabel(d.displayName)
+                        .accessibilityValue("\(d.level)%")
                     }
                 }
             }
             if let event = store.nextEvent {
                 HStack(spacing: 8) {
-                    RoundedRectangle(cornerRadius: 2).fill(event.colorHex.flatMap(Color.init(hex:)) ?? .red).frame(width: 3, height: 26)
+                    RoundedRectangle(cornerRadius: 1.5, style: .continuous).fill(event.colorHex.flatMap(Color.init(hex:)) ?? .red).frame(width: 3, height: 26)
                     VStack(alignment: .leading, spacing: 0) {
-                        Text(event.title).font(.system(size: 13, weight: .semibold, design: .rounded)).lineLimit(1)
+                        Text(event.title).font(.system(size: 13, weight: .semibold)).lineLimit(1)
                         Text(event.isHappeningNow ? "Now" : TimeFormat.time(event.start, h24: settings.config.use24Hour))
-                            .font(.system(size: 11, design: .rounded)).foregroundStyle(.white.opacity(0.55))
+                            .font(.system(size: 11)).islandSecondary()
                     }
                 }
             }
@@ -1011,7 +1123,7 @@ private struct WidgetsPage: View {
             .font(.system(size: 18, weight: .semibold))
             VStack(alignment: .leading, spacing: 0) {
                 Text(title).font(.system(size: 15, weight: .semibold, design: .rounded)).monospacedDigit()
-                Text(detail).font(.system(size: 10, weight: .medium, design: .rounded)).foregroundStyle(.white.opacity(0.55))
+                Text(detail).font(.system(size: 10, weight: .medium)).islandSecondary()
             }
         }
     }
@@ -1044,9 +1156,9 @@ private struct ShelfPage: View {
             if shelf.items.isEmpty {
                 VStack(spacing: 6) {
                     Image(systemName: "tray.and.arrow.down.fill").font(.system(size: 22))
-                    Text("Drop files, images, links or text").font(.system(size: 13, weight: .medium, design: .rounded))
-                    Text("Drag them back out to any app").font(.system(size: 11, design: .rounded))
-                        .foregroundStyle(.white.opacity(0.5))
+                    Text("Drop files, images, links or text").font(.system(size: 13, weight: .medium))
+                    Text("Drag them back out to any app").font(.system(size: 11))
+                        .islandSecondary()
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
@@ -1063,19 +1175,14 @@ private struct ShelfPage: View {
         }
         .overlay(alignment: .topTrailing) {
             if !shelf.items.isEmpty {
-                Button { shelf.clear() } label: {
-                    Text("Clear all").font(.system(size: 10, weight: .semibold, design: .rounded))
-                        .foregroundStyle(.white.opacity(0.6))
-                        .padding(.horizontal, 7).padding(.vertical, 3)
-                        .background(Capsule().fill(Color.white.opacity(0.1)))
-                }
-                .buttonStyle(.plain)
-                .padding(6)
+                Button("Clear All") { shelf.confirmAndClear() }
+                    .buttonStyle(IslandPillButtonStyle())
+                    .padding(4)
             }
         }
         .overlay(alignment: .bottom) {
             if let notice = shelf.notice {
-                Text(notice).font(.system(size: 10, weight: .semibold, design: .rounded))
+                Text(notice).font(.system(size: 11, weight: .semibold))
                     .padding(.horizontal, 8).padding(.vertical, 3)
                     .background(Capsule().fill(Color.black.opacity(0.75)))
                     .padding(.bottom, 4)
@@ -1099,7 +1206,7 @@ private struct ShelfItemView: View {
         VStack(spacing: 3) {
             Image(nsImage: shelf.thumbnails[url] ?? NSWorkspace.shared.icon(forFile: url.path))
                 .resizable().aspectRatio(contentMode: .fit).frame(width: 40, height: 40)
-            Text(url.lastPathComponent).font(.system(size: 9, weight: .medium, design: .rounded))
+            Text(url.lastPathComponent).font(.system(size: 10, weight: .medium))
                 .lineLimit(2).multilineTextAlignment(.center).frame(width: 64)
         }
         .overlay(alignment: .topTrailing) {
@@ -1107,10 +1214,13 @@ private struct ShelfItemView: View {
                 Button { shelf.remove(url) } label: {
                     Image(systemName: "xmark.circle.fill").font(.system(size: 13))
                         .symbolRenderingMode(.palette).foregroundStyle(.white, Color.black.opacity(0.7))
+                        .frame(width: 24, height: 24)
+                        .contentShape(Circle())
                 }
                 .buttonStyle(.plain)
-                .offset(x: 2, y: -4)
+                .offset(x: 7, y: -9)
                 .help("Remove from Shelf")
+                .accessibilityLabel("Remove from Shelf")
             }
         }
         .onHover { hover.on = $0 }
@@ -1124,7 +1234,7 @@ private struct ShelfItemView: View {
             LinkSendMenu(url: url)
             Divider()
             Button("Remove from Shelf") { shelf.remove(url) }
-            Button("Clear Shelf") { shelf.clear() }
+            Button("Clear Shelf…") { shelf.confirmAndClear() }
         }
     }
 }
@@ -1147,22 +1257,28 @@ private struct TimerPage: View {
                         .font(.system(size: 18, weight: .semibold, design: .rounded)).monospacedDigit()
                 }
                 .frame(width: 88, height: 88)
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel("Timer")
+                .accessibilityValue(timer.isRunning ? "\(formatDuration(remaining)) remaining" : "Not running")
             }
             VStack(alignment: .leading, spacing: 8) {
                 LazyVGrid(columns: Array(repeating: GridItem(.fixed(56), spacing: 6), count: 3), spacing: 6) {
                     ForEach(presets, id: \.self) { minutes in
                         Button { timer.start(minutes: minutes) } label: {
-                            Text("\(minutes)m").font(.system(size: 12, weight: .semibold, design: .rounded))
+                            Text("\(minutes)m").font(.system(size: 13, weight: .semibold))
                                 .frame(width: 54, height: 26)
                                 .background(Capsule().fill(Color.white.opacity(0.12)))
                         }
                         .buttonStyle(.plain)
+                        .accessibilityLabel("\(minutes) minute timer")
                     }
                 }
                 if timer.isRunning {
                     Button { timer.cancel() } label: {
                         Label("Cancel", systemImage: "xmark.circle.fill")
-                            .font(.system(size: 12, weight: .semibold, design: .rounded)).foregroundStyle(.orange)
+                            .font(.system(size: 13, weight: .semibold)).foregroundStyle(.orange)
+                            .frame(minHeight: 24)
+                            .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
                 }
@@ -1193,15 +1309,15 @@ private struct NotificationBanner: View {
             VStack(alignment: .leading, spacing: 2) {
                 HStack {
                     Text(note.title.isEmpty ? note.appName : note.title)
-                        .font(.system(size: 13, weight: .semibold, design: .rounded))
+                        .font(.system(size: 13, weight: .semibold))
                     Spacer(minLength: 6)
-                    Text(note.appName).font(.system(size: 10, weight: .medium, design: .rounded))
-                        .foregroundStyle(.white.opacity(0.45))
+                    Text(note.appName).font(.system(size: 10, weight: .medium))
+                        .islandSecondary()
                 }
                 .lineLimit(1)
                 if settings.config.notificationShowBody {
                     Text([note.subtitle, note.body].filter { !$0.isEmpty }.joined(separator: " — "))
-                        .font(.system(size: 12, design: .rounded))
+                        .font(.system(size: 12))
                         .foregroundStyle(.white.opacity(0.7))
                         .lineLimit(2)
                 }
@@ -1212,11 +1328,14 @@ private struct NotificationBanner: View {
                     .foregroundStyle(.white.opacity(0.75))
                     .frame(width: 24, height: 24)
                     .islandGlass(Circle())
+                    .accessibilityHidden(true)
             }
         }
         .foregroundStyle(.white)
         .padding(11)
         .notificationPlatter(RoundedRectangle(cornerRadius: 24, style: .continuous))
+        .accessibilityElement(children: .combine)
+        .accessibilityHint(note.canReply ? "Opens a reply" : "Opens \(note.appName)")
         .padding(.top, notchHeight + 4)
         .padding(.horizontal, 12)
         .padding(.bottom, 8)
@@ -1224,7 +1343,7 @@ private struct NotificationBanner: View {
     }
 }
 
-/// Blur + scale + fade, used for content appearing inside the island.
+/// Scale + fade (blur only where asked for), used for content appearing inside the island.
 private struct SoftAppear: ViewModifier {
     var progress: CGFloat
     var scale: CGFloat = 0.9
@@ -1262,17 +1381,19 @@ struct AnimatedPadlock: View {
                 RoundedRectangle(cornerRadius: w * 0.18, style: .continuous)
                     .fill(Color.white)
                     .frame(width: w, height: bodyH)
-                    .scaleEffect(state.pulse ? 1.12 : 1)
+                    .scaleEffect(state.pulse ? 1.06 : 1)
             }
             .frame(width: w, height: h, alignment: .bottom)
         }
         .onAppear {
-            // Start in the opposite pose, then spring into place.
+            // Reduce Motion: just the final pose.
+            guard !IslandMotion.reduceMotion else { state.open = !locked; return }
+            // Start in the opposite pose, then snap into place with one small pulse.
             state.open = locked
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) {
-                withAnimation(.spring(response: 0.38, dampingFraction: 0.55)) { state.open = !locked }
-                withAnimation(.spring(response: 0.25, dampingFraction: 0.5).delay(0.18)) { state.pulse = true }
-                withAnimation(.spring(response: 0.3, dampingFraction: 0.7).delay(0.36)) { state.pulse = false }
+                withAnimation(.snappy(duration: 0.3)) { state.open = !locked }
+                withAnimation(.snappy(duration: 0.2).delay(0.18)) { state.pulse = true }
+                withAnimation(.snappy(duration: 0.25).delay(0.36)) { state.pulse = false }
             }
         }
     }
@@ -1295,26 +1416,16 @@ private struct Shackle: Shape {
     }
 }
 
-/// A soft glow that slowly breathes while the Mac is locked.
-struct BreathingGlow: View {
+/// A small, still accent-coloured dot while the Mac is locked (no glow, nothing animating).
+struct AccentDot: View {
     let color: Color
 
     var body: some View {
-        TimelineView(.animation(minimumInterval: 1.0 / 30.0)) { ctx in
-            let t = ctx.date.timeIntervalSinceReferenceDate
-            let phase = (sin(t * 1.6) + 1) / 2 // 0...1, ~4 s cycle
-            ZStack {
-                Circle()
-                    .fill(color.opacity(0.35 + 0.35 * phase))
-                    .frame(width: 14, height: 14)
-                    .blur(radius: 4 + 3 * phase)
-                Circle()
-                    .fill(color)
-                    .frame(width: 5 + 2 * phase, height: 5 + 2 * phase)
-                    .shadow(color: color, radius: 3 + 3 * phase)
-            }
+        Circle()
+            .fill(color)
+            .frame(width: 6, height: 6)
             .frame(width: 18, height: 18)
-        }
+            .accessibilityHidden(true)
     }
 }
 
@@ -1330,7 +1441,7 @@ struct AppearBounce: ViewModifier {
         content
             .symbolEffect(.bounce.up.byLayer, value: trigger.count)
             .onAppear {
-                guard enabled else { return }
+                guard enabled, !IslandMotion.reduceMotion else { return }
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.22) { trigger.count += 1 }
             }
     }
@@ -1342,15 +1453,18 @@ private final class BounceTrigger: ObservableObject {
 
 // MARK: - Media button
 
-/// A media control that squishes on press and bounces its symbol when tapped.
+/// A media control that presses in slightly and plays ONE symbol effect when tapped: the skip
+/// buttons wiggle in their direction, the others bounce. Reduce Motion: no symbol effect at all.
 private struct MediaButton: View {
     let symbol: String
     let size: CGFloat
+    let label: String
     let tint: Color
     let haptics: Bool
     let action: () -> Void
     @StateObject private var taps = TapCounter()
     @ObservedObject private var media = MediaController.shared
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     private var isForward: Bool { symbol.contains("forward") }
     private var isBackward: Bool { symbol.contains("backward") }
 
@@ -1358,60 +1472,67 @@ private struct MediaButton: View {
         Button {
             if haptics { Haptics.play(.generic) }
             taps.count += 1
-            let direction: CGFloat = symbol.contains("forward") ? 1 : (symbol.contains("backward") ? -1 : 0)
-            if direction != 0 {
-                NotchModel.shared.jiggle(direction)
-                withAnimation(.easeOut(duration: 0.1)) { taps.dart = 14 * direction }
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
-                    withAnimation(.spring(response: 0.4, dampingFraction: 0.38)) { taps.dart = 0 }
-                }
-            }
+            let direction: CGFloat = isForward ? 1 : (isBackward ? -1 : 0)
+            if direction != 0 { NotchModel.shared.jiggle(direction) }
             action()
         } label: {
             Image(systemName: symbol)
                 .font(.system(size: size, weight: .semibold))
                 .foregroundStyle(tint)
                 // Skip buttons: directional wiggle (driven by the media controller, so it also plays for
-                // key/swipe skips and survives the view rebuilding) plus a dart. Others bounce.
-                .offset(x: taps.dart)
-                .rotationEffect(.degrees(Double(taps.dart) * 0.9))
-                .scaleEffect(1 + abs(taps.dart) / 14 * 0.22)
-                .modifier(SkipWiggle(forward: isForward ? media.skipForwardCount : 0, back: isBackward ? media.skipBackCount : 0))
-                .symbolEffect(.bounce, value: isForward || isBackward ? 0 : taps.count)
+                // key/swipe skips and survives the view rebuilding). Others bounce.
+                .modifier(SkipWiggle(forward: isForward && !reduceMotion ? media.skipForwardCount : 0,
+                                     back: isBackward && !reduceMotion ? media.skipBackCount : 0))
+                .symbolEffect(.bounce, value: isForward || isBackward || reduceMotion ? 0 : taps.count)
                 .contentTransition(.symbolEffect(.replace.offUp))
                 .frame(width: 38, height: 34)
                 .contentShape(Rectangle())
         }
         .buttonStyle(SquishButtonStyle())
+        .accessibilityLabel(label)
+        .help(label)
     }
 }
 
-/// Directional SF Symbol wiggle for the skip buttons (macOS 15+; older systems keep the dart).
+/// Directional SF Symbol wiggle for the skip buttons (macOS 15+; a bounce before that).
 private struct SkipWiggle: ViewModifier {
     let forward: Int
     let back: Int
     func body(content: Content) -> some View {
         if #available(macOS 15.0, *) {
             content
-                .symbolEffect(.wiggle.right.byLayer, options: .repeat(2).speed(1.1), value: forward)
-                .symbolEffect(.wiggle.left.byLayer, options: .repeat(2).speed(1.1), value: back)
+                .symbolEffect(.wiggle.right.byLayer, options: .speed(1.1), value: forward)
+                .symbolEffect(.wiggle.left.byLayer, options: .speed(1.1), value: back)
         } else {
-            content
+            content.symbolEffect(.bounce, value: forward + back)
         }
     }
 }
 
 private final class TapCounter: ObservableObject {
     @Published var count = 0
-    @Published var dart: CGFloat = 0
 }
 
+/// Press feedback like Apple's controls: a slight press-in that settles without bouncing.
 private struct SquishButtonStyle: ButtonStyle {
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
-            .scaleEffect(configuration.isPressed ? 0.82 : 1)
+            .scaleEffect(configuration.isPressed ? 0.92 : 1)
             .opacity(configuration.isPressed ? 0.75 : 1)
-            .animation(.spring(response: 0.22, dampingFraction: 0.6), value: configuration.isPressed)
+            .animation(.snappy(duration: 0.2), value: configuration.isPressed)
+    }
+}
+
+/// A small capsule text button in the island ("Clear All"): 24 pt tall, so it's easy to hit.
+private struct IslandPillButtonStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .font(.system(size: 11, weight: .semibold))
+            .foregroundStyle(.white.opacity(0.75))
+            .padding(.horizontal, 9)
+            .frame(minHeight: 24)
+            .background(Capsule().fill(Color.white.opacity(configuration.isPressed ? 0.18 : 0.1)))
+            .contentShape(Capsule())
     }
 }
 
@@ -1432,11 +1553,11 @@ private struct SongPeek: View {
                 Spacer()
                 WaveformBars(color: media.artworkColor, playing: true, count: 5, maxHeight: 12, barWidth: 2.5, gap: 1)
             }
-            .padding(.horizontal, 11)
+            .padding(.horizontal, Wing.trailingInset)
             .frame(height: notchHeight)
             Text("♪ \(title) · \(artist)")
                 .font(.system(size: 13, weight: .medium))
-                .foregroundStyle(Color(white: 0.78))
+                .foregroundStyle(.secondary)
                 .lineLimit(1)
                 .padding(.horizontal, 16)
                 .padding(.top, 10)
@@ -1467,23 +1588,25 @@ private struct NotificationsPage: View {
             VStack(spacing: 6) {
                 Image(systemName: "app.badge").font(.system(size: 20))
                 Text(settings.config.mirrorNotifications ? "Allow Full Disk Access to see notifications here" : "Notifications are turned off")
-                    .font(.system(size: 12, weight: .medium, design: .rounded))
+                    .font(.system(size: 13, weight: .medium))
                 Button("Open Settings") { AppActions.shared.openSettingsPage("integrations") }
-                    .buttonStyle(.plain).font(.system(size: 11, weight: .semibold, design: .rounded)).foregroundStyle(.blue)
+                    .buttonStyle(.plain).font(.system(size: 11, weight: .semibold)).foregroundStyle(Color.accentColor)
+                    .frame(minHeight: 24)
+                    .contentShape(Rectangle())
             }
             .foregroundStyle(.white.opacity(0.8))
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else if mirror.recent.isEmpty {
-            Text("No notifications yet").font(.system(size: 12, weight: .medium, design: .rounded))
-                .foregroundStyle(.white.opacity(0.55))
+            Text("No Notifications").font(.system(size: 13, weight: .medium))
+                .islandSecondary()
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else {
             VStack(spacing: 6) {
                 HStack {
-                    Text("Notifications").font(.system(size: 11, weight: .semibold, design: .rounded)).foregroundStyle(.white.opacity(0.5))
+                    Text("Notifications").font(.system(size: 11, weight: .semibold)).islandSecondary()
                     Spacer()
-                    Button("Clear all") { withAnimation(IslandMotion.page) { mirror.clearAll() } }
-                        .buttonStyle(.plain).font(.system(size: 11, weight: .semibold, design: .rounded)).foregroundStyle(.white.opacity(0.7))
+                    Button("Clear All") { withAnimation(IslandMotion.page) { mirror.clearAll() } }
+                        .buttonStyle(IslandPillButtonStyle())
                 }
                 .padding(.horizontal, 4)
                 ScrollView(.vertical, showsIndicators: false) {
@@ -1529,28 +1652,34 @@ private struct NotificationRow: View {
                 .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
                 VStack(alignment: .leading, spacing: 1) {
                     HStack(spacing: 4) {
-                        Text(note.appName.uppercased()).font(.system(size: 9, weight: .semibold, design: .rounded))
-                            .foregroundStyle(.white.opacity(0.45)).lineLimit(1)
+                        Text(note.appName).font(.system(size: 10, weight: .semibold))
+                            .islandSecondary().lineLimit(1)
                         Spacer(minLength: 4)
                         // Updated once a minute (a per-second relative date redrew every row constantly).
                         TimelineView(.periodic(from: .now, by: 60)) { context in
-                            Text(shortAgo(note.date, now: context.date)).font(.system(size: 9, design: .rounded))
-                                .foregroundStyle(.white.opacity(0.4))
+                            Text(shortAgo(note.date, now: context.date)).font(.system(size: 10))
+                                .islandSecondary()
                         }
                         if hover.on {
+                            // A 24 pt target around the 11 pt glyph; the negative padding keeps the
+                            // row's height unchanged while it shows.
                             Button { withAnimation(IslandMotion.page) { NotificationMirror.shared.dismiss(note.id) } } label: {
                                 Image(systemName: "xmark.circle.fill").font(.system(size: 11)).foregroundStyle(.white.opacity(0.6))
+                                    .frame(width: 24, height: 24)
+                                    .contentShape(Circle())
                             }
                             .buttonStyle(.plain)
+                            .padding(-6)
+                            .accessibilityLabel("Dismiss")
                             .transition(.opacity)
                         }
                     }
                     if !note.title.isEmpty {
-                        Text(note.title).font(.system(size: 12, weight: .semibold, design: .rounded)).lineLimit(1)
+                        Text(note.title).font(.system(size: 13, weight: .semibold)).lineLimit(1)
                     }
                     if settings.config.notificationShowBody {
                         Text([note.subtitle, note.body].filter { !$0.isEmpty }.joined(separator: " — "))
-                            .font(.system(size: 11, design: .rounded)).foregroundStyle(.white.opacity(0.7)).lineLimit(3)
+                            .font(.system(size: 11)).foregroundStyle(.white.opacity(0.7)).lineLimit(3)
                     }
                 }
                 if canReply {
@@ -1562,27 +1691,32 @@ private struct NotificationRow: View {
                         }
                     } label: {
                         Image(systemName: "arrowshape.turn.up.left.fill").font(.system(size: 11, weight: .semibold))
-                            .foregroundStyle(.white.opacity(0.7)).frame(width: 22, height: 22)
+                            .foregroundStyle(.white.opacity(0.7)).frame(width: 24, height: 24)
+                            .contentShape(Rectangle())
                     }
                     .buttonStyle(SquishButtonStyle())
+                    .accessibilityLabel("Reply")
+                    .help("Reply")
                 }
             }
             if reply.activeID == note.id {
                 HStack(spacing: 6) {
                     TextField("Reply to \(note.title)…", text: $reply.text)
                         .textFieldStyle(.plain)
-                        .font(.system(size: 12, design: .rounded))
+                        .font(.system(size: 13))
                         .padding(.horizontal, 10).padding(.vertical, 6)
                         .islandGlass(Capsule())
                         .onSubmit { send() }
                     Button(action: send) {
-                        Image(systemName: "arrow.up.circle.fill").font(.system(size: 20)).foregroundStyle(.blue)
+                        Image(systemName: "arrow.up.circle.fill").font(.system(size: 20)).foregroundStyle(Color.accentColor)
+                            .frame(width: 24, height: 24)
                     }
                     .buttonStyle(SquishButtonStyle())
+                    .accessibilityLabel("Send")
                     .disabled(reply.text.trimmingCharacters(in: .whitespaces).isEmpty)
                 }
                 if let status = reply.status {
-                    Text(status).font(.system(size: 10, design: .rounded)).foregroundStyle(.white.opacity(0.6))
+                    Text(status).font(.system(size: 11)).islandSecondary(0.6)
                 }
             }
         }
@@ -1717,13 +1851,12 @@ private struct HUDBar: View {
     var body: some View {
         Group {
             if style == "level" {
-                // The bar and its glow take the colour of the current level.
+                // The bar takes the colour of the current level (a flat fill, no glow).
                 let tint = HUDBar.levelColor(level)
                 Capsule().fill(tint.opacity(0.2)).frame(width: width, height: 3)
                     .overlay(alignment: .leading) {
                         Capsule().fill(tint)
                             .frame(width: max(level > 0 ? 3 : 0, width * CGFloat(level)), height: 3)
-                            .shadow(color: tint.opacity(0.9), radius: 3)
                     }
                     .animation(.easeOut(duration: 0.2), value: level)
             } else if style == "gradient" {
@@ -1734,14 +1867,13 @@ private struct HUDBar: View {
                         .mask(alignment: .leading) {
                             Capsule().frame(width: max(level > 0 ? 4 : 0, width * CGFloat(level)), height: 4)
                         }
-                        .shadow(color: HUDBar.levelColor(level).opacity(0.7), radius: 3)
                 }
             } else if style == "glow" {
+                // Kept for saved settings: now a thin flat bar (no glow).
                 Capsule().fill(color.opacity(0.22)).frame(width: width, height: 3)
                     .overlay(alignment: .leading) {
                         Capsule().fill(color)
                             .frame(width: max(level > 0 ? 3 : 0, width * CGFloat(level)), height: 3)
-                            .shadow(color: color.opacity(0.9), radius: 3)
                     }
             } else if style == "segments" {
                 HStack(spacing: 2) {
@@ -1763,6 +1895,9 @@ private struct HUDBar: View {
             }
         }
         .animation(.snappy(duration: 0.18), value: level)
+        .accessibilityElement()
+        .accessibilityLabel("Level")
+        .accessibilityValue("\(Int((level * 100).rounded()))%")
     }
 }
 
@@ -1776,31 +1911,31 @@ private struct CalendarPage: View {
     var body: some View {
         HStack(alignment: .top, spacing: 16) {
             MonthGrid(eventDays: store.eventDays)
-                .frame(width: 150)
+                .frame(width: 160)
             VStack(alignment: .leading, spacing: 7) {
-                Text(TimeFormat.date(Date(), long: true)).font(.system(size: 12, weight: .semibold, design: .rounded))
-                    .foregroundStyle(.white.opacity(0.6))
+                Text(TimeFormat.date(Date(), long: true)).font(.system(size: 13, weight: .semibold))
+                    .islandSecondary(0.6)
                 if store.upcomingEvents.isEmpty {
                     if let w = store.weather {
                         HStack(spacing: 6) {
                             Image(systemName: w.symbol).symbolRenderingMode(.multicolor)
                             Text("Your day is clear · \(Int(w.temperature.rounded()))° \(w.condition)")
                         }
-                        .font(.system(size: 12, weight: .medium, design: .rounded))
+                        .font(.system(size: 13, weight: .medium))
                     } else {
                         Text(store.calendarStatus ?? "Your day is clear")
-                            .font(.system(size: 12, weight: .medium, design: .rounded))
+                            .font(.system(size: 13, weight: .medium))
                     }
                 } else {
                     ForEach(Array(store.upcomingEvents.prefix(3).enumerated()), id: \.offset) { _, event in
                         HStack(spacing: 8) {
-                            RoundedRectangle(cornerRadius: 1.5)
+                            RoundedRectangle(cornerRadius: 1.5, style: .continuous)
                                 .fill(event.colorHex.flatMap(Color.init(hex:)) ?? .red)
                                 .frame(width: 3, height: 26)
                             VStack(alignment: .leading, spacing: 0) {
-                                Text(event.title).font(.system(size: 12, weight: .semibold, design: .rounded)).lineLimit(1)
+                                Text(event.title).font(.system(size: 13, weight: .semibold)).lineLimit(1)
                                 Text(event.isHappeningNow ? "Now" : "\(TimeFormat.time(event.start, h24: settings.config.use24Hour)) – \(TimeFormat.time(event.end, h24: settings.config.use24Hour))")
-                                    .font(.system(size: 10, design: .rounded)).foregroundStyle(.white.opacity(0.55))
+                                    .font(.system(size: 11)).islandSecondary()
                             }
                         }
                     }
@@ -1825,29 +1960,47 @@ private struct MonthGrid: View {
         let todayDay = calendar.component(.day, from: today)
         let symbols = calendar.veryShortStandaloneWeekdaySymbols
         let ordered = Array(symbols[(calendar.firstWeekday - 1)...] + symbols[..<(calendar.firstWeekday - 1)])
-        let columns = Array(repeating: GridItem(.fixed(18), spacing: 3), count: 7)
+        let columns = Array(repeating: GridItem(.fixed(19), spacing: 3), count: 7)
 
         VStack(alignment: .leading, spacing: 4) {
-            Text(today.formatted(.dateTime.month(.wide))).font(.system(size: 12, weight: .bold, design: .rounded))
+            Text(today.formatted(.dateTime.month(.wide))).font(.system(size: 13, weight: .bold))
                 .foregroundStyle(.red)
-            LazyVGrid(columns: columns, spacing: 3) {
-                ForEach(Array(ordered.enumerated()), id: \.offset) { _, s in
-                    Text(s).font(.system(size: 8, weight: .semibold, design: .rounded)).foregroundStyle(.white.opacity(0.4))
-                }
-                ForEach(0..<lead, id: \.self) { _ in Color.clear.frame(height: 16) }
-                ForEach(1...days, id: \.self) { day in
-                    VStack(spacing: 1) {
-                        Text("\(day)")
-                            .font(.system(size: 9, weight: day == todayDay ? .bold : .medium, design: .rounded))
-                            .foregroundStyle(day == todayDay ? .white : .white.opacity(day < todayDay ? 0.35 : 0.8))
-                            .frame(width: 16, height: 12)
-                            .background(Circle().fill(day == todayDay ? Color.red : .clear).frame(width: 15, height: 15))
-                        Circle().fill(eventDays.contains(day) ? Color.white.opacity(0.6) : .clear).frame(width: 2.5, height: 2.5)
+            // One ForEach over cells with unique ids: separate ForEach loops over 0..<7, 0..<lead
+            // and 1...days repeated ids, and the lazy grid dropped the first days of the month.
+            let cells: [(id: String, day: Int?, weekday: String?)] =
+                ordered.enumerated().map { ("w\($0.offset)", nil, $0.element) }
+                + (0..<lead).map { ("l\($0)", nil, nil) }
+                + (1...days).map { ("d\($0)", $0, nil) }
+            LazyVGrid(columns: columns, spacing: 2) {
+                ForEach(cells, id: \.id) { cell in
+                    if let s = cell.weekday {
+                        Text(s).font(.system(size: 10, weight: .semibold)).islandSecondary()
+                    } else if let day = cell.day {
+                        dayCell(day, today: todayDay)
+                    } else {
+                        Color.clear.frame(height: 16)
                     }
-                    .frame(height: 16)
                 }
             }
         }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(today.formatted(.dateTime.month(.wide).year()))
+    }
+
+    private func dayCell(_ day: Int, today: Int) -> some View {
+        // The event dot hangs just under the number, inside the same 16 pt row.
+        Text("\(day)")
+            .font(.system(size: 10, weight: day == today ? .bold : .medium))
+            .monospacedDigit()
+            .foregroundStyle(day == today ? .white : .white.opacity(day < today ? 0.55 : 0.85))
+            .frame(width: 19, height: 14)
+            .background(Circle().fill(day == today ? Color.red : .clear).frame(width: 17, height: 17))
+            .overlay(alignment: .bottom) {
+                Circle().fill(eventDays.contains(day) && day != today ? Color.white.opacity(0.6) : .clear)
+                    .frame(width: 3, height: 3)
+                    .offset(y: 3)
+            }
+            .frame(height: 16, alignment: .top)
     }
 }
 
@@ -1876,41 +2029,71 @@ extension View {
             self.glassEffect(.regular, in: shape)
         } else {
             self.background(.ultraThinMaterial, in: shape)
-                .overlay(shape.stroke(Color.white.opacity(0.12), lineWidth: 0.5))
         }
     }
 }
 
 extension View {
     /// Notification banners and rows: Liquid Glass or solid, per Settings › Notifications & Apps.
-    @ViewBuilder
     func notificationPlatter<S: Shape>(_ shape: S) -> some View {
-        switch AppSettings.shared.config.notificationStyle {
-        case "solid": self.background(shape.fill(Color.white.opacity(0.09)))
-        case "dark": self.background(shape.fill(Color.black.opacity(0.55))).overlay(shape.stroke(Color.white.opacity(0.10), lineWidth: 0.5))
-        case "light": self.background(shape.fill(Color.white.opacity(0.22))).overlay(shape.stroke(Color.white.opacity(0.3), lineWidth: 0.5))
+        modifier(NotificationPlatter(shape: shape))
+    }
+
+    /// Secondary text in the island: never fainter than `opacity` (0.55, about 5.9:1 on black),
+    /// and 0.7 with Increase Contrast.
+    func islandSecondary(_ opacity: Double = IslandInk.secondary) -> some View {
+        modifier(IslandSecondaryText(opacity: opacity))
+    }
+}
+
+/// Text opacities for the (always dark) island.
+enum IslandInk {
+    static let secondary: Double = 0.55
+    static let increasedContrast: Double = 0.7
+
+    static func secondary(_ opacity: Double, increasedContrast: Bool) -> Double {
+        increasedContrast ? max(Self.increasedContrast, opacity) : max(secondary, opacity)
+    }
+}
+
+private struct IslandSecondaryText: ViewModifier {
+    let opacity: Double
+    @Environment(\.colorSchemeContrast) private var contrast
+
+    func body(content: Content) -> some View {
+        content.foregroundStyle(.white.opacity(IslandInk.secondary(opacity, increasedContrast: contrast == .increased)))
+    }
+}
+
+/// The platter styles; with Reduce Transparency the see-through ones (clear, tinted) are solid.
+private struct NotificationPlatter<S: Shape>: ViewModifier {
+    let shape: S
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+
+    func body(content: Content) -> some View {
+        let style = AppSettings.shared.config.notificationStyle
+        switch reduceTransparency && ["clear", "tinted"].contains(style) ? "solid" : style {
+        case "solid": content.background(shape.fill(Color.white.opacity(0.09)))
+        case "dark": content.background(shape.fill(Color.black.opacity(0.55)))
+        case "light": content.background(shape.fill(Color.white.opacity(0.22)))
         case "clear":
-            if #available(macOS 26.0, *) { self.glassEffect(.clear, in: shape) } else { self.islandGlass(shape) }
+            if #available(macOS 26.0, *) { content.glassEffect(.clear, in: shape) } else { content.islandGlass(shape) }
         case "tinted":
             if #available(macOS 26.0, *) {
-                self.glassEffect(.regular.tint(Color.accentColor.opacity(0.35)), in: shape)
+                content.glassEffect(.regular.tint(Color.accentColor.opacity(0.35)), in: shape)
             } else {
-                self.background(shape.fill(Color.accentColor.opacity(0.25)))
+                content.background(shape.fill(Color.accentColor.opacity(0.25)))
             }
-        default: self.islandGlass(shape)
+        default: content.islandGlass(shape)
         }
     }
 }
 
 private final class RowHover: ObservableObject { @Published var on = false }
 
-/// "now", "5m", "2h", "3d".
+/// "now", "5m", "2h", "3d" (localised: see RelativeAge).
 func shortAgo(_ date: Date, now: Date) -> String {
-    let s = max(0, now.timeIntervalSince(date))
-    if s < 60 { return "now" }
-    if s < 3600 { return "\(Int(s / 60))m" }
-    if s < 86400 { return "\(Int(s / 3600))h" }
-    return "\(Int(s / 86400))d"
+    RelativeAge.short(now.timeIntervalSince(date))
 }
 
 /// Groups glass shapes so they render together (much cheaper than separate glass layers).
@@ -1963,3 +2146,72 @@ enum SFSymbol {
         }
     }
 }
+
+#if DEBUG
+// MARK: - Snapshot renders (debug builds only)
+
+/// Island states drawn off-screen for `--snapshot <dir> --ui`, at a 185 × 37.5 pt notch (scale 1).
+@MainActor
+enum IslandSnapshot {
+    static let geometry = NotchGeometry(centerX: 0, screenTop: 0, width: 185, height: 37.5, hasNotch: true)
+
+    /// A closed island showing `content` (sized by the same rules as the live island).
+    static func compact(_ content: NotchContent) -> some View {
+        let g = geometry
+        let size = NotchController.size(for: content, geometry: g, scale: 1, transient: nil,
+                                        hudShowsPercent: AppSettings.shared.config.hudShowsPercent)
+        let r = IslandCorners.closed
+        let shape = NotchShape(bottomRadius: r.bottom, flare: r.flare)
+        return ZStack(alignment: .top) {
+            shape.fill(Color.black)
+            CompactActivity(content: content, notchWidth: g.width, height: g.height)
+        }
+        .frame(width: size.width, height: size.height)
+        .clipShape(shape)
+        .overlay(alignment: .top) {
+            // Where the camera housing is, for checking the wings clear it.
+            Rectangle().stroke(Color.red.opacity(0.5), lineWidth: 1).frame(width: g.width, height: g.height)
+        }
+    }
+
+    /// The open island on `page`.
+    static func expanded(_ page: NotchPage) -> some View {
+        let g = geometry
+        let size = NotchController.expandedSize(geometry: g, scale: 1)
+        let r = IslandCorners.expanded
+        let shape = NotchShape(bottomRadius: r.bottom, flare: r.flare)
+        NotchModel.shared.page = page
+        return ZStack(alignment: .top) {
+            shape.fill(Color.black)
+            ExpandedNotch(notchHeight: g.height, notchWidth: g.width)
+                .frame(width: size.width, height: size.height)
+        }
+        .frame(width: size.width, height: size.height)
+        .clipShape(shape)
+    }
+
+    static func banner(_ note: MirroredNotification) -> some View {
+        let g = geometry
+        let size = NotchController.size(for: .transient(.notification(note)), geometry: g, scale: 1, transient: nil, hudShowsPercent: false)
+        let shape = NotchShape(bottomRadius: IslandCorners.peek.bottom, flare: IslandCorners.peek.flare)
+        return ZStack(alignment: .top) {
+            shape.fill(Color.black)
+            NotificationBanner(note: note, notchHeight: g.height)
+        }
+        .frame(width: size.width, height: size.height)
+        .clipShape(shape)
+    }
+
+    static func songPeek(title: String, artist: String) -> some View {
+        let g = geometry
+        let size = NotchController.size(for: .transient(.songChange(title: title, artist: artist)), geometry: g, scale: 1, transient: nil, hudShowsPercent: false)
+        let shape = NotchShape(bottomRadius: IslandCorners.peek.bottom, flare: IslandCorners.peek.flare)
+        return ZStack(alignment: .top) {
+            shape.fill(Color.black)
+            SongPeek(title: title, artist: artist, notchHeight: g.height)
+        }
+        .frame(width: size.width, height: size.height)
+        .clipShape(shape)
+    }
+}
+#endif

@@ -71,7 +71,8 @@ final class MenuPanelModel: ObservableObject {
 /// click on the status item.
 @MainActor
 final class MenuPanelController: NSObject {
-    static let width: CGFloat = 380
+    /// About as wide as Control Center and Apple's menu bar extras.
+    static let width: CGFloat = 320
     private static let cornerRadius: CGFloat = 18
 
     private let panel: MenuPanelWindow
@@ -232,14 +233,18 @@ final class MenuPanelController: NSObject {
         monitors.removeAll()
     }
 
+    /// A stretchable mask with continuous (squircle) corners. A continuous corner eases in over
+    /// about 1.53 × the radius, so the caps cover that much and only straight edges stretch.
     private static func roundedMask(radius: CGFloat) -> NSImage {
-        let edge = radius * 2 + 1
+        let cap = ceil(radius * 1.6)
+        let edge = cap * 2 + 1
         let image = NSImage(size: NSSize(width: edge, height: edge), flipped: false) { rect in
             NSColor.black.setFill()
-            NSBezierPath(roundedRect: rect, xRadius: radius, yRadius: radius).fill()
+            let path = Path(roundedRect: rect, cornerRadius: radius, style: .continuous).cgPath
+            NSBezierPath(cgPath: path).fill()
             return true
         }
-        image.capInsets = NSEdgeInsets(top: radius, left: radius, bottom: radius, right: radius)
+        image.capInsets = NSEdgeInsets(top: cap, left: cap, bottom: cap, right: cap)
         image.resizingMode = .stretch
         return image
     }
@@ -265,8 +270,7 @@ struct MenuPanelView: View {
     @ObservedObject private var updater = Updater.shared
 
     var body: some View {
-        VStack(spacing: 14) {
-            header
+        VStack(spacing: 12) {
             tabBar
             VStack(alignment: .leading, spacing: 8) {
                 sectionTitle
@@ -285,20 +289,6 @@ struct MenuPanelView: View {
         .font(.system(size: 13))
     }
 
-    private var header: some View {
-        VStack(spacing: 4) {
-            Image(nsImage: NSApp.applicationIconImage)
-                .resizable()
-                .interpolation(.high)
-                .frame(width: 44, height: 44)
-            Text("Notch").font(.system(size: 13, weight: .semibold))
-            Text("Version \(updater.currentVersion)")
-                .font(.system(size: 11))
-                .foregroundStyle(.secondary)
-        }
-        .padding(.top, 2)
-    }
-
     private var tabBar: some View {
         HStack(spacing: 2) {
             ForEach(MenuPanelTab.allCases) { tab in
@@ -313,7 +303,7 @@ struct MenuPanelView: View {
                             .fill(selected ? Color.accentColor : Color.clear))
                         .overlay(alignment: .topTrailing) {
                             if tab == .about && updater.updateAvailable {
-                                Circle().fill(Color.red).frame(width: 7, height: 7).offset(x: -10, y: 5)
+                                Circle().fill(Color(nsColor: .systemRed)).frame(width: 7, height: 7).offset(x: -8, y: 5)
                             }
                         }
                         .contentShape(Rectangle())
@@ -321,6 +311,7 @@ struct MenuPanelView: View {
                 .buttonStyle(.plain)
                 .help(tab.title)
                 .accessibilityLabel(tab.title)
+                .accessibilityAddTraits(selected ? .isSelected : [])
             }
         }
         .padding(4)
@@ -329,10 +320,8 @@ struct MenuPanelView: View {
 
     private var sectionTitle: some View {
         HStack {
-            Text(model.tab.title.uppercased())
-                .font(.system(size: 11, weight: .semibold))
-                .tracking(0.6)
-                .foregroundStyle(.secondary)
+            Text(model.tab.title)
+                .font(.system(size: 13, weight: .semibold))
             Spacer()
             Button {
                 let page = model.tab.settingsPage
@@ -347,13 +336,14 @@ struct MenuPanelView: View {
                 }
             } label: {
                 Image(systemName: "gearshape")
-                    .font(.system(size: 12))
+                    .font(.system(size: 13))
                     .foregroundStyle(.secondary)
-                    .frame(width: 20, height: 20)
+                    .frame(width: 24, height: 24)
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .help("\(model.tab.title) Settings")
+            .accessibilityLabel("\(model.tab.title) Settings")
         }
         .padding(.horizontal, 4)
     }
@@ -423,7 +413,7 @@ private struct NowPlayingSection: View {
             PanelCard {
                 VStack(spacing: 6) {
                     Image(systemName: "music.note").font(.system(size: 20)).foregroundStyle(.secondary)
-                    Text("Nothing playing").foregroundStyle(.secondary)
+                    Text("Not Playing").foregroundStyle(.secondary)
                 }
                 .frame(maxWidth: .infinity)
                 .padding(.vertical, 18)
@@ -467,9 +457,9 @@ private struct IslandSection: View {
             PanelDivider()
             HStack(spacing: 10) {
                 PanelIcon(symbol: "cursorarrow.rays")
-                Text("Expand on")
+                Text("Open on")
                 Spacer()
-                Picker("Expand on", selection: $settings.config.notchExpandMode) {
+                Picker("Open on", selection: $settings.config.notchExpandMode) {
                     ForEach(NotchExpandMode.allCases) { Text($0.title).tag($0) }
                 }
                 .labelsHidden()
@@ -479,7 +469,7 @@ private struct IslandSection: View {
             }
             .rowPadding()
             PanelDivider()
-            PanelToggleRow(symbol: "arrow.up.left.and.arrow.down.right", title: "Hide in fullscreen apps",
+            PanelToggleRow(symbol: "arrow.up.left.and.arrow.down.right", title: "Hide in full-screen apps",
                            isOn: $settings.config.notchHideInFullscreen)
             PanelDivider()
             PanelToggleRow(symbol: "hand.draw", title: "Swipe to skip tracks", isOn: $settings.config.swipeToSkip)
@@ -488,7 +478,7 @@ private struct IslandSection: View {
         }
         if settings.config.notchEnabled && settings.config.notchExpandMode != .never {
             PanelCard {
-                PanelRow(symbol: "rectangle.expand.vertical", title: "Open island", chevron: true) {
+                PanelRow(symbol: "rectangle.expand.vertical", title: "Open Island", chevron: true) {
                     MenuPanelModel.shared.dismiss()
                     AppDelegate.shared?.notch?.expandPinned()
                 }
@@ -529,15 +519,17 @@ private struct ShelfSection: View {
         }
         PanelCard {
             if AppSettings.shared.config.notchEnabled {
-                PanelRow(symbol: "rectangle.expand.vertical", title: "Open shelf", chevron: true) {
+                PanelRow(symbol: "rectangle.expand.vertical", title: "Open Shelf", chevron: true) {
                     MenuPanelModel.shared.dismiss()
                     AppDelegate.shared?.notch?.expandPinned(on: .shelf)
                 }
                 PanelDivider()
             }
-            PanelRow(symbol: "trash", title: "Clear shelf", tint: .red) { shelf.clear() }
-                .disabled(shelf.items.isEmpty)
-                .opacity(shelf.items.isEmpty ? 0.45 : 1)
+            PanelRow(symbol: "trash", title: "Clear Shelf…", tint: Color(nsColor: .systemRed)) {
+                MenuPanelModel.shared.dismiss()
+                shelf.confirmAndClear()
+            }
+            .disabled(shelf.items.isEmpty)
         }
         // Notch Link: poke a paired Mac that's nearby.
         if !link.reachable.isEmpty {
@@ -559,12 +551,12 @@ private struct LockScreenSection: View {
             PanelToggleRow(symbol: "lock.rectangle", title: "Show widgets on lock screen",
                            isOn: $settings.config.lockScreenWidgets)
             PanelDivider()
-            PanelRow(symbol: "eye", title: "Preview on lock screen") {
+            PanelRow(symbol: "eye", title: "Preview on Lock Screen") {
                 MenuPanelModel.shared.dismiss()
                 AppActions.shared.previewLockScreen()
             }
             PanelDivider()
-            PanelRow(symbol: "arrow.clockwise", title: "Refresh now") {
+            PanelRow(symbol: "arrow.clockwise", title: "Refresh Now") {
                 AppActions.shared.refreshAll()
                 AppActions.shared.rebakeWallpaper()
             }
@@ -763,15 +755,17 @@ private struct PanelRow: View {
     var chevron = false
     var tint: Color? = nil
     var action: () -> Void
+    /// Explicit colours don't dim on their own, so a disabled row uses the system's tertiary label.
+    @Environment(\.isEnabled) private var isEnabled
 
     var body: some View {
         Button(action: action) {
             HStack(spacing: 10) {
                 Image(systemName: symbol)
                     .font(.system(size: 13))
-                    .foregroundStyle(tint ?? Color.secondary)
+                    .foregroundStyle(isEnabled ? AnyShapeStyle(tint ?? Color.secondary) : AnyShapeStyle(.tertiary))
                     .frame(width: 18)
-                Text(title).foregroundStyle(tint ?? Color.primary)
+                Text(title).foregroundStyle(isEnabled ? AnyShapeStyle(tint ?? Color.primary) : AnyShapeStyle(.tertiary))
                 Spacer()
                 if chevron {
                     Image(systemName: "chevron.right").font(.system(size: 10, weight: .semibold)).foregroundStyle(.tertiary)
@@ -794,7 +788,7 @@ private struct PanelToggleRow: View {
             PanelIcon(symbol: symbol)
             Text(title)
             Spacer()
-            Toggle(title, isOn: $isOn).labelsHidden().toggleStyle(.switch).controlSize(.mini)
+            Toggle(title, isOn: $isOn).labelsHidden().toggleStyle(.switch).controlSize(.small)
         }
         .rowPadding()
     }
@@ -821,6 +815,6 @@ private struct FooterButtonStyle: ButtonStyle {
             .frame(height: 32)
             .background(RoundedRectangle(cornerRadius: 10, style: .continuous)
                 .fill(Color.primary.opacity(configuration.isPressed ? 0.14 : 0.08)))
-            .contentShape(Rectangle())
+            .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
     }
 }

@@ -925,7 +925,7 @@ struct CalendarWidget: View {
             } else {
                 WidgetContainer {
                     HStack(spacing: 10 * k) {
-                        RoundedRectangle(cornerRadius: 2 * k)
+                        RoundedRectangle(cornerRadius: 2 * k, style: .continuous)
                             .fill(event?.colorHex.flatMap(Color.init(hex:)) ?? theme.accent)
                             .frame(width: 4 * k, height: 36 * k)
                         VStack(alignment: .leading, spacing: 2 * k) {

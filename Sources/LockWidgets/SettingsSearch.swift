@@ -206,45 +206,23 @@ final class SettingsSearchModel: ObservableObject {
 
 // MARK: - Tab bar
 
-/// Segmented tabs for a sidebar section: the selected tab sits on a sliding accent pill.
+/// The pages of a sidebar section as a native segmented control, centred (keyboard focus, arrow
+/// keys and VoiceOver come with it).
 struct SettingsTabBar: View {
     let pages: [(SettingsPage, String)]
     let selection: SettingsPage
     let select: (SettingsPage) -> Void
-    @ObservedObject private var badges = NewBadges.shared
-    @Namespace private var pill
 
     var body: some View {
-        HStack(spacing: 2) {
+        Picker("Page", selection: Binding(get: { selection }, set: { select($0) })) {
             ForEach(pages, id: \.0) { page, title in
-                let selected = page == selection
-                Button { select(page) } label: {
-                    HStack(spacing: 4) {
-                        Text(title).lineLimit(1)
-                        if badges.isNew(page) && !selected {
-                            Circle().fill(Color.accentColor).frame(width: 5, height: 5)
-                        }
-                    }
-                    .font(.system(size: 11.5, weight: .medium))
-                    .foregroundStyle(selected ? Color.white : Color.secondary)
-                    .padding(.horizontal, 8)
-                    .frame(maxWidth: .infinity, minHeight: 24)
-                    .background {
-                        if selected {
-                            RoundedRectangle(cornerRadius: 7, style: .continuous)
-                                .fill(Color.accentColor)
-                                .matchedGeometryEffect(id: "pill", in: pill)
-                        }
-                    }
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityAddTraits(selected ? .isSelected : [])
+                Text(title).tag(page)
             }
         }
-        .padding(2)
-        .background(RoundedRectangle(cornerRadius: 9, style: .continuous).fill(Color.primary.opacity(0.06)))
-        .animation(.spring(response: 0.32, dampingFraction: 0.82), value: selection)
+        .pickerStyle(.segmented)
+        .labelsHidden()
+        .fixedSize()
+        .frame(maxWidth: .infinity)
     }
 }
 
@@ -360,7 +338,22 @@ enum SettingsPageReset {
         a.informativeText = "Options on this page go back to their defaults. Other pages stay as they are."
         a.addButton(withTitle: "Reset")
         a.addButton(withTitle: "Cancel")
+        a.buttons[0].hasDestructiveAction = true
+        a.buttons[1].keyEquivalent = "\u{1b}" // Esc
         guard a.runModal() == .alertFirstButtonReturn else { return }
         withAnimation(.easeInOut(duration: 0.2)) { AppSettings.shared.resetTab(page.rawValue) }
+    }
+
+    /// Settings › General › Restore Defaults…: every setting back to its default, after asking.
+    static func confirmAndRestoreDefaults() {
+        let a = NSAlert()
+        a.messageText = "Restore Default Settings?"
+        a.informativeText = "All Notch settings go back to their defaults. Sign-ins, Notch Link pairings and shelf files aren't affected."
+        a.addButton(withTitle: "Restore Defaults")
+        a.addButton(withTitle: "Cancel")
+        a.buttons[0].hasDestructiveAction = true
+        a.buttons[1].keyEquivalent = "\u{1b}" // Esc
+        guard a.runModal() == .alertFirstButtonReturn else { return }
+        withAnimation(.easeInOut(duration: 0.2)) { AppSettings.shared.resetToDefaults() }
     }
 }

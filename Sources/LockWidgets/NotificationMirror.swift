@@ -384,3 +384,13 @@ final class NotificationMirror: ObservableObject {
         return .success((rows, maxID))
     }
 }
+
+#if DEBUG
+extension NotificationMirror {
+    /// Snapshot renders only: sample notifications without reading the notification database.
+    func injectSnapshotNotifications(_ notes: [MirroredNotification]) {
+        recent = notes
+        hasAccess = true
+    }
+}
+#endif

@@ -80,7 +80,8 @@ final class NotchModel: ObservableObject {
     /// One big jiggle in `direction` (-1 left, +1 right): lurch, then a wobbly spring back.
     func jiggle(_ direction: CGFloat) {
         let cfg = AppSettings.shared.config
-        guard cfg.skipJiggle else { return }
+        // Reduce Motion: the island doesn't lurch.
+        guard cfg.skipJiggle, !IslandMotion.reduceMotion else { return }
         withAnimation(.easeOut(duration: 0.09)) { nudge = CGFloat(cfg.skipJiggleAmount) * direction }
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.09) {
             withAnimation(.spring(response: 0.5, dampingFraction: 0.32)) { self.nudge = 0 }
@@ -90,6 +91,8 @@ final class NotchModel: ObservableObject {
     /// A poke from another Mac (Notch Link): a quick side-to-side wobble. Unlike the skip jiggle
     /// it doesn't depend on that setting.
     func wobble() {
+        // Reduce Motion: the haptic tap alone.
+        guard !IslandMotion.reduceMotion else { Haptics.play(.generic); return }
         let steps: [CGFloat] = [14, -11, 7, -3, 0]
         for (i, x) in steps.enumerated() {
             DispatchQueue.main.asyncAfter(deadline: .now() + Double(i) * 0.09) {
@@ -375,6 +378,27 @@ final class ShelfModel: ObservableObject {
         save()
     }
 
+    /// Clear Shelf / Clear All: asks first when clearing would delete Notch's own copies of
+    /// dropped text and images (the user's files are only taken off the list, so no question then).
+    func confirmAndClear() {
+        guard !items.isEmpty else { return }
+        let cacheDir = Self.cacheDir.standardizedFileURL.path
+        guard ShelfCache.clearNeedsConfirmation(items: items.map { $0.standardizedFileURL.path }, cacheDir: cacheDir) else {
+            clear()
+            return
+        }
+        NSApp.activate(ignoringOtherApps: true)
+        let alert = NSAlert()
+        alert.messageText = "Clear the Shelf?"
+        alert.informativeText = "Items dropped as text or images will be deleted. Your own files stay where they are."
+        alert.addButton(withTitle: "Clear")
+        alert.addButton(withTitle: "Cancel")
+        alert.buttons[0].hasDestructiveAction = true
+        alert.buttons[1].keyEquivalent = "\u{1b}" // Esc
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        clear()
+    }
+
     private func save() { AppSettings.shared.config.shelfItems = items.map(\.path) }
 
     func showNotice(_ text: String) {
@@ -388,7 +412,7 @@ final class ShelfModel: ObservableObject {
     /// Files we created for non-file drops are ours to delete; the user's own files never are.
     private func deleteIfCached(_ url: URL) {
         thumbnails[url] = nil
-        guard url.standardizedFileURL.path.hasPrefix(Self.cacheDir.standardizedFileURL.path + "/") else { return }
+        guard ShelfCache.isCached(url.standardizedFileURL.path, cacheDir: Self.cacheDir.standardizedFileURL.path) else { return }
         try? FileManager.default.removeItem(at: url)
     }
 
@@ -978,8 +1002,16 @@ final class NotchController {
 
     private static func missionControlIsOpen() -> Bool {
         guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as? [[String: Any]] else { return false }
+        // Mission Control's overlay is a Dock window on layer 20 that covers a whole screen. Dock
+        // stacks (Downloads fan/grid), Dock menus and app-name tooltips use the same layer but are
+        // smaller — counting those hid the island whenever you opened something from the Dock.
+        let screens = NSScreen.screens.map(\.frame.size)
         return list.contains { w in
-            (w[kCGWindowOwnerName as String] as? String) == "Dock" && (w[kCGWindowLayer as String] as? Int) == 20
+            guard (w[kCGWindowOwnerName as String] as? String) == "Dock",
+                  (w[kCGWindowLayer as String] as? Int) == 20,
+                  let b = w[kCGWindowBounds as String] as? [String: CGFloat] else { return false }
+            let width = b["Width"] ?? 0, height = b["Height"] ?? 0
+            return screens.contains { width >= $0.width - 2 && height >= $0.height - 2 }
         }
     }
 
@@ -1211,16 +1243,28 @@ final class NotchController {
     func islandSize() -> CGSize {
         let g = geometry
         let k = scale
+        if model.expanded { return Self.expandedSize(geometry: g, scale: k) }
+        let content = NotchContent.current(model: model)
+        // Breathe a little when the pointer reaches the notch, so it feels alive.
+        let grow: CGFloat = model.hovering && hoverZone().contains(NSEvent.mouseLocation) ? 1 : 0
+        let swell = CGSize(width: Wing.hoverGrowth.width * k * grow, height: Wing.hoverGrowth.height * k * grow)
+        return Self.size(for: content, geometry: g, scale: k, swell: swell, transient: model.transient,
+                         hudShowsPercent: settings.config.hudShowsPercent)
+    }
+
+    /// The open island.
+    static func expandedSize(geometry g: NotchGeometry, scale k: CGFloat) -> CGSize {
+        CGSize(width: max(368 * k, g.width + 160 * k), height: 180 * k)
+    }
+
+    /// The closed island showing `content` (also used by the snapshot renders).
+    static func size(for content: NotchContent, geometry g: NotchGeometry, scale k: CGFloat, swell: CGSize = .zero,
+                     transient: LiveActivity?, hudShowsPercent: Bool) -> CGSize {
         // Compact-activity labels use a FIXED point size, so their width must not shrink below the
         // k = 1 budget on small notches / the short non-notch pill (where k clamps to 0.75) — that is
         // what clipped "On Hold" and long device names. `t` grows the text budget on big notches but
         // never shrinks it below the fixed-text worst case, so content always fits any notch width.
         let t = max(k, 1)
-        if model.expanded { return CGSize(width: max(368 * k, g.width + 160 * k), height: 179.5 * k) }
-        let content = NotchContent.current(model: model)
-        // Breathe a little when the pointer reaches the notch, so it feels alive.
-        let grow: CGFloat = model.hovering && hoverZone().contains(NSEvent.mouseLocation) ? 1 : 0
-        let swell = CGSize(width: Wing.hoverGrowth.width * k * grow, height: Wing.hoverGrowth.height * k * grow)
         if case .transient(.notification) = content { return CGSize(width: max(340 * k, g.width + 140 * k), height: g.height + 56 * k) }
         if case .transient(.songChange) = content { return CGSize(width: max(300 * k, g.width + 92 * k), height: 80 * k) }
         // Wings with text: both sides = the wider side's reserved content (see Wing), times `t`.
@@ -1236,11 +1280,11 @@ final class NotchController {
             return CGSize(width: size.width + swell.width, height: size.height + swell.height)
         case .hud(let kind, _, _):
             // Symbol + "Display"/"Sound" | 44 pt bar (+ a 26 pt percentage column).
-            let label = Wing.text(kind == .brightness ? "Display" : "Sound", rounded: false)
-            return wings(glyph + 6 + label, 44 + (settings.config.hudShowsPercent ? 7 + 26 : 0))
+            let label = Wing.text(kind == .brightness ? "Display" : "Sound")
+            return wings(glyph + 6 + label, 44 + (hudShowsPercent ? 7 + 26 : 0))
         case .device:
             // Symbol | name (truncated) + battery ring.
-            guard case .device(let name, _, let level) = model.transient else { return wings(glyph, 0) }
+            guard case .device(let name, _, let level) = transient else { return wings(glyph, 0) }
             let nameWidth = min(Wing.nameCap, Wing.text(name, size: 11, weight: .medium))
             return wings(glyph, nameWidth + (level == nil ? 0 : 6 + 17))
         case .transient(.accessoryBattery(let name, _, let level)):
@@ -1273,7 +1317,7 @@ final class NotchController {
             // Never narrower than the old rule: a 12 pt "-12°" must fit even on a short notch / pill.
             let size = wings(glyph, Wing.text(temperature, digits: true))
             return CGSize(width: max(size.width, g.width + 2 * max(g.height * 0.95, 42)), height: g.height)
-        case .idleNotPlaying: return wings(glyph, Wing.text("Not playing"))
+        case .idleNotPlaying: return wings(glyph, Wing.text("Not Playing"))
         default: return CGSize(width: g.width + 2 * 50 * t, height: g.height)
         }
     }
@@ -1726,7 +1770,7 @@ enum NotchContent: Equatable {
     /// playing indicator (the title shows in the open island).
     case watching
     case idleWeather
-    /// Idle: a dimmed note and "Not playing".
+    /// Idle: a dimmed note and "Not Playing".
     case idleNotPlaying
 
     @MainActor

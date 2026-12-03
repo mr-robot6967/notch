@@ -55,6 +55,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             return
         }
         if let dir = Snapshot.outputDirectory {
+            #if DEBUG
+            // `--ui`: the island, Settings, the menu bar panel and the welcome (debug builds only).
+            if CommandLine.arguments.contains("--ui") {
+                SnapshotUI.run(into: dir, settings: settings)
+                return
+            }
+            #endif
             Snapshot.run(into: dir, settings: settings, store: store)
             return
         }
@@ -165,8 +172,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         let menu = NSMenu()
         menu.delegate = self
+        menu.addItem(menuItem("About Notch", #selector(showAbout)))
+        menu.addItem(.separator())
         menu.addItem(menuItem("Show Widgets on Lock Screen", #selector(toggleLockScreen), tag: .lockScreen))
-        menu.addItem(menuItem("Preview on Lock Screen", #selector(previewLockScreen), key: "p"))
+        // No ⌘P: that's Print everywhere else.
+        menu.addItem(menuItem("Preview on Lock Screen", #selector(previewLockScreen)))
         menu.addItem(.separator())
         menu.addItem(menuItem("Refresh Now", #selector(refresh), key: "r"))
         menu.addItem(menuItem("Check for Updates…", #selector(updateAction), tag: .update))
@@ -235,6 +245,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc private func refresh() { store.refreshAll(); baker?.bake() }
     @objc private func openSettings() { settingsWindow?.show() }
     @objc private func showWhatsNew() { WhatsNewController.shared.show() }
+    /// The standard About panel (name, icon, version, copyright from Info.plist) with a link to the project.
+    @objc private func showAbout() {
+        let credits = NSMutableAttributedString(string: "Your notch, lock screen and widgets, together.\n",
+                                                attributes: [.font: NSFont.systemFont(ofSize: 11),
+                                                             .foregroundColor: NSColor.secondaryLabelColor])
+        if let url = URL(string: "https://github.com/\(Updater.repo)") {
+            credits.append(NSAttributedString(string: "GitHub", attributes: [.font: NSFont.systemFont(ofSize: 11), .link: url]))
+        }
+        let centred = NSMutableParagraphStyle()
+        centred.alignment = .center
+        credits.addAttribute(.paragraphStyle, value: centred, range: NSRange(location: 0, length: credits.length))
+        NSApp.activate(ignoringOtherApps: true)
+        NSApp.orderFrontStandardAboutPanel(options: [.credits: credits])
+    }
     /// "Update to X…" installs; otherwise checks now and shows the result in Settings › General.
     @objc private func updateAction() {
         if Updater.shared.updateAvailable {

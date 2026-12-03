@@ -306,15 +306,15 @@ struct LinkOfferView: View {
                 .resizable().frame(width: 40, height: 40)
             VStack(alignment: .leading, spacing: 2) {
                 Text("\(link.name(for: offer.peerID)) wants to send")
-                    .font(.system(size: 12, weight: .medium, design: .rounded))
+                    .font(.system(size: 13, weight: .medium))
                     .foregroundStyle(.white.opacity(0.6))
                     .lineLimit(1)
                 Text(offer.fileName)
-                    .font(.system(size: 14, weight: .semibold, design: .rounded))
+                    .font(.system(size: 15, weight: .semibold))
                     .lineLimit(1).truncationMode(.middle)
                 Text(ByteCountFormatter.string(fromByteCount: offer.size, countStyle: .file))
-                    .font(.system(size: 11, design: .rounded))
-                    .foregroundStyle(.white.opacity(0.5))
+                    .font(.system(size: 11))
+                    .islandSecondary()
             }
             Spacer(minLength: 8)
             Button("Decline") { link.respond(accept: false) }
@@ -335,7 +335,7 @@ struct LinkTransferBar: View {
         VStack(alignment: .leading, spacing: 4) {
             HStack(spacing: 6) {
                 Text(transfer.direction == .sending ? "Sending to \(link.name(for: transfer.peerID))" : "From \(link.name(for: transfer.peerID))")
-                    .foregroundStyle(.white.opacity(0.55))
+                    .islandSecondary()
                 Text(transfer.fileName).lineLimit(1).truncationMode(.middle)
                 Spacer(minLength: 4)
                 Button { link.cancel(transfer) } label: {
@@ -343,11 +343,15 @@ struct LinkTransferBar: View {
                         .foregroundStyle(.white.opacity(0.6))
                         .frame(width: 16, height: 16)
                         .background(Circle().fill(Color.white.opacity(0.12)))
+                        .frame(width: 24, height: 24)
+                        .contentShape(Circle())
                 }
                 .buttonStyle(.plain)
+                .padding(-4)
                 .help("Cancel")
+                .accessibilityLabel("Cancel")
             }
-            .font(.system(size: 10, weight: .medium, design: .rounded))
+            .font(.system(size: 10, weight: .medium))
             GeometryReader { geo in
                 Capsule().fill(Color.white.opacity(0.15))
                     .overlay(alignment: .leading) {
@@ -367,13 +371,13 @@ struct LinkSendStrip: View {
 
     var body: some View {
         HStack(spacing: 8) {
-            Text("Send to").font(.system(size: 11, weight: .medium, design: .rounded))
-                .foregroundStyle(.white.opacity(0.55))
+            Text("Send to").font(.system(size: 11, weight: .medium))
+                .islandSecondary()
             ForEach(link.reachable) { peer in
                 Button { link.sendCandidates(to: peer.id) } label: {
                     HStack(spacing: 5) {
                         Image(systemName: "laptopcomputer").font(.system(size: 11, weight: .semibold))
-                        Text(peer.name).font(.system(size: 11, weight: .semibold, design: .rounded)).lineLimit(1)
+                        Text(peer.name).font(.system(size: 11, weight: .semibold)).lineLimit(1)
                     }
                     .padding(.horizontal, 10).padding(.vertical, 5)
                     .background(Capsule().fill(Color.white.opacity(0.14)))
@@ -388,9 +392,12 @@ struct LinkSendStrip: View {
                     .foregroundStyle(.white.opacity(0.6))
                     .frame(width: 16, height: 16)
                     .background(Circle().fill(Color.white.opacity(0.12)))
+                    .frame(width: 24, height: 24)
+                    .contentShape(Circle())
             }
             .buttonStyle(.plain)
-            .help("Not now")
+            .help("Not Now")
+            .accessibilityLabel("Not Now")
         }
     }
 }
@@ -399,7 +406,7 @@ struct LinkPillStyle: ButtonStyle {
     var prominent: Bool
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
-            .font(.system(size: 12, weight: .semibold, design: .rounded))
+            .font(.system(size: 13, weight: .semibold))
             .foregroundStyle(prominent ? Color.black : Color.white)
             .padding(.horizontal, 14).padding(.vertical, 7)
             .background(Capsule().fill(prominent ? Color.white : Color.white.opacity(0.14)))
