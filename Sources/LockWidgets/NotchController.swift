@@ -68,18 +68,7 @@ enum NotchPage: String, CaseIterable, Identifiable, Codable {
     }
 }
 
-/// One set of springs for the whole island so every change morphs the same, smooth way.
-enum IslandMotion {
-    // Measured from the reference: open overshoots ~7 % and settles in ~450 ms; close is a
-    // critically damped ~200 ms; activities overshoot slightly and settle in ~330 ms.
-    static let open = Animation.spring(response: 0.34, dampingFraction: 0.62)
-    static let close = Animation.spring(response: 0.22, dampingFraction: 1.0)
-    static let activity = Animation.spring(response: 0.3, dampingFraction: 0.68)
-    static let hover = Animation.spring(response: 0.34, dampingFraction: 0.72)
-    static let page = Animation.spring(response: 0.4, dampingFraction: 0.86)
-    /// Now Playing / Now Watching retracting into the notch: slow, soft, no overshoot (~0.6 s).
-    static let retract = Animation.spring(response: 0.6, dampingFraction: 1.0)
-}
+// IslandMotion (the island's springs) lives in IslandLayout.swift.
 
 @MainActor
 final class NotchModel: ObservableObject {
@@ -665,6 +654,19 @@ final class NotchController {
     private var cancellables = Set<AnyCancellable>()
     private var hoverWork: DispatchWorkItem?
     private var collapseWork: DispatchWorkItem?
+    /// Pending end of the hover swell (debounced; see mouseMoved).
+    private var unhoverWork: DispatchWorkItem?
+    /// How long the pointer must stay out before the hover ends.
+    static let hoverExitDebounce: TimeInterval = 0.1
+    /// Gap between the two "pointer is outside" samples that confirm closing the open island.
+    static let exitConfirmInterval: TimeInterval = 0.08
+
+    /// The open island may close: the pointer is outside it and no file drag is still headed for it.
+    private func pointerAwayFromOpenIsland() -> Bool {
+        let now = NSEvent.mouseLocation
+        if NSEvent.pressedMouseButtons & 1 != 0 && DropCatcher.shared.dragActive && inDragOpenZone(now) { return false }
+        return !islandRect(padding: 18).contains(now)
+    }
     private var lastPluggedIn: Bool?
     private var lastChargeState: ChargeState?
     private var lastStateFlash = Date.distantPast
@@ -841,6 +843,7 @@ final class NotchController {
                 guard let self else { return }
                 self.hoverWork?.cancel(); self.hoverWork = nil
                 self.collapseWork?.cancel(); self.collapseWork = nil
+                self.unhoverWork?.cancel(); self.unhoverWork = nil
                 if self.model.expanded { self.collapse() }
                 if self.model.hovering { self.model.hovering = false }
                 self.resetScroll()
@@ -1217,36 +1220,60 @@ final class NotchController {
         let content = NotchContent.current(model: model)
         // Breathe a little when the pointer reaches the notch, so it feels alive.
         let grow: CGFloat = model.hovering && hoverZone().contains(NSEvent.mouseLocation) ? 1 : 0
+        let swell = CGSize(width: Wing.hoverGrowth.width * k * grow, height: Wing.hoverGrowth.height * k * grow)
         if case .transient(.notification) = content { return CGSize(width: max(340 * k, g.width + 140 * k), height: g.height + 56 * k) }
         if case .transient(.songChange) = content { return CGSize(width: max(300 * k, g.width + 92 * k), height: 80 * k) }
+        // Wings with text: both sides = the wider side's reserved content (see Wing), times `t`.
+        func wings(_ left: CGFloat, _ right: CGFloat) -> CGSize {
+            CGSize(width: g.width + 2 * Wing.side(left: left, right: right) * t, height: g.height)
+        }
+        let glyph = Wing.glyph
         switch content {
-        case .idle: return CGSize(width: g.width + 6 * k * grow, height: g.height + 2 * k * grow)
-        case .nowPlaying: return CGSize(width: g.width + 2 * 37 * t + 4 * k * grow, height: g.height + 1.5 * k * grow)
-        // Just the service mark and a playing indicator: the same footprint as the music activity.
-        case .watching: return CGSize(width: g.width + 2 * 37 * t + 4 * k * grow, height: g.height + 1.5 * k * grow)
-        case .hud: return CGSize(width: g.width + 2 * (settings.config.hudShowsPercent ? 92 : 66) * t, height: g.height)
-        case .device: return CGSize(width: g.width + 2 * 96 * t, height: g.height)
-        // Device symbol on the left; name (truncated) + percentage on the right.
-        case .transient(.accessoryBattery): return CGSize(width: g.width + 2 * 110 * t, height: g.height)
-        // Thumbnail on the left, "Added to Shelf" on the right.
-        case .transient(.screenshot): return CGSize(width: g.width + 2 * 104 * t, height: g.height)
-        case .transient(.event): return CGSize(width: g.width + 2 * 110 * t, height: g.height)
+        case .idle: return CGSize(width: g.width + swell.width, height: g.height + swell.height)
+        // Artwork | waveform (or the service mark | waveform): square wings.
+        case .nowPlaying, .watching:
+            let size = wings(glyph, 16.5)
+            return CGSize(width: size.width + swell.width, height: size.height + swell.height)
+        case .hud(let kind, _, _):
+            // Symbol + "Display"/"Sound" | 44 pt bar (+ a 26 pt percentage column).
+            let label = Wing.text(kind == .brightness ? "Display" : "Sound", rounded: false)
+            return wings(glyph + 6 + label, 44 + (settings.config.hudShowsPercent ? 7 + 26 : 0))
+        case .device:
+            // Symbol | name (truncated) + battery ring.
+            guard case .device(let name, _, let level) = model.transient else { return wings(glyph, 0) }
+            let nameWidth = min(Wing.nameCap, Wing.text(name, size: 11, weight: .medium))
+            return wings(glyph, nameWidth + (level == nil ? 0 : 6 + 17))
+        case .transient(.accessoryBattery(let name, _, let level)):
+            let nameWidth = min(Wing.nameCap, Wing.text(name, size: 11, weight: .medium))
+            return wings(glyph, nameWidth + 6 + Wing.text("\(level)%", digits: true))
+        // Thumbnail | "Added to Shelf".
+        case .transient(.screenshot): return wings(26, Wing.text("Added to Shelf"))
+        case .transient(.event(let title, let minutes, _)):
+            let when = Wing.text(minutes <= 0 ? "now" : "\(minutes)m", digits: true)
+            return wings(glyph, min(Wing.titleCap, Wing.text(title)) + 4 + when)
         case .transient(.charging(_, let state)):
-            // Room for "On Hold 100%" + battery icon on one line (fixed-size, so use `t`, not `k`).
-            return CGSize(width: g.width + 2 * (state == .onHold || state == .charged ? 132 : 80) * t, height: g.height)
-        case .transient(.lowPower): return CGSize(width: g.width + 2 * 80 * t, height: g.height)
-        case .transient(.focus(_, let mode)):
-            // Symbol + name on the left, "On"/"Off" on the right; the name is measured (fixed-size
-            // text, so `t`), so long custom Focus names get room instead of wrapping.
-            let side = min(150, max(72, FocusLabel.nameWidth(mode.name) + 40))
-            return CGSize(width: g.width + 2 * side * t, height: g.height)
-        case .transient(.lowBattery): return CGSize(width: g.width + 2 * 60 * t, height: g.height)
-        case .timer: return CGSize(width: g.width + 2 * 70 * t, height: g.height)
+            // ["On Hold" / "Charged"] + "100%" (reserved, so the level never shifts it) + battery glyph.
+            let label: CGFloat = state == .onHold ? Wing.text("On Hold") + 5
+                : state == .charged ? Wing.text("Charged") + 5 : 0
+            return wings(glyph, label + Wing.text("100%", digits: true) + 5 + Wing.batteryGlyph)
+        case .transient(.lowPower(let on)): return wings(glyph, Wing.text(on ? "Low Power" : "Off"))
+        case .transient(.focus(let on, let mode)):
+            // Symbol + name | "On"/"Off"; the name is measured so long custom Focus names get room.
+            return wings(glyph + 6 + FocusLabel.nameWidth(mode.name), Wing.text(on ? "On" : "Off"))
+        case .transient(.lowBattery):
+            return wings(Wing.batteryGlyph, Wing.text("100%", digits: true))
+        case .timer:
+            // Reserve the widest countdown of the current format, so the island doesn't twitch per second.
+            let template = Wing.countdownTemplate(for: NotchTimer.shared.remaining())
+            return wings(glyph, Wing.text(template, digits: true))
+        case .transient(.timerDone): return wings(glyph, Wing.text("Done"))
         case .locked: return CGSize(width: g.width + 2 * (g.height * 0.8), height: g.height)
-        // At least 42 pt a side: the 12 pt temperature ("-12°") didn't fit in 0.95 × a short notch
-        // (or the pill on Macs without one) and wrapped/truncated.
-        case .idleWeather: return CGSize(width: g.width + 2 * max(g.height * 0.95, 42), height: g.height)
-        case .idleNotPlaying: return CGSize(width: g.width + 2 * 84 * t, height: g.height) // fits "Not playing"
+        case .idleWeather:
+            let temperature = WidgetStore.shared.weather.map { "\(Int($0.temperature.rounded()))°" } ?? "-12°"
+            // Never narrower than the old rule: a 12 pt "-12°" must fit even on a short notch / pill.
+            let size = wings(glyph, Wing.text(temperature, digits: true))
+            return CGSize(width: max(size.width, g.width + 2 * max(g.height * 0.95, 42)), height: g.height)
+        case .idleNotPlaying: return wings(glyph, Wing.text("Not playing"))
         default: return CGSize(width: g.width + 2 * 50 * t, height: g.height)
         }
     }
@@ -1566,19 +1593,44 @@ final class NotchController {
         }
         syncDropCatcher()
         let inZone = hoverZone().contains(mouse)
-        if inside != model.hovering || inZone != lastInZone {
-            lastInZone = inZone
-            withAnimation(IslandMotion.hover) {
-                model.hovering = inside
-                model.objectWillChange.send()
+        if inside {
+            // Back inside before the exit debounce ran out: it never left, as far as the island cares.
+            unhoverWork?.cancel()
+            unhoverWork = nil
+            if !model.hovering || inZone != lastInZone {
+                lastInZone = inZone
+                withAnimation(IslandMotion.hover) {
+                    model.hovering = true
+                    model.objectWillChange.send()
+                }
+            }
+        } else if model.hovering {
+            // Leaving is debounced (~100 ms) and re-checked against the pointer, so brushing past the
+            // edge and straight back doesn't make the island shrink and swell again.
+            if unhoverWork == nil {
+                let work = DispatchWorkItem { [weak self] in
+                    guard let self else { return }
+                    self.unhoverWork = nil
+                    guard self.model.hovering,
+                          !self.islandRect(padding: self.model.expanded ? 18 : 6).contains(NSEvent.mouseLocation) else { return }
+                    self.lastInZone = false
+                    withAnimation(IslandMotion.hover) {
+                        self.model.hovering = false
+                        self.model.objectWillChange.send()
+                    }
+                }
+                unhoverWork = work
+                DispatchQueue.main.asyncAfter(deadline: .now() + Self.hoverExitDebounce, execute: work)
             }
         }
 
-
         if inside { pinnedUntil = nil }
-        if inside && !model.expanded {
+        if inside {
+            // Any pending close is moot once the pointer is back over the island (open or closed).
             collapseWork?.cancel()
             collapseWork = nil
+        }
+        if inside && !model.expanded {
             // Opening needs the pointer up in the notch itself (or a file being dragged near it).
             guard dragging || hoverZone().contains(mouse) else { hoverWork?.cancel(); hoverWork = nil; return }
             let hover = settings.config.notchExpandMode == .hover
@@ -1607,12 +1659,18 @@ final class NotchController {
             // close the island under it (it used to collapse 0.35 s later, back to the top edge).
             let dragHeld = dragging && DropCatcher.shared.dragActive && inDragOpenZone(mouse)
             if model.expanded && collapseWork == nil && !dragHeld {
+                // Close only when the pointer is still away after the delay AND on a second sample a
+                // moment later, so a brief slip past the edge (or a jittery reading) doesn't close it.
                 let work = DispatchWorkItem { [weak self] in
                     guard let self else { return }
-                    self.collapseWork = nil
-                    let now = NSEvent.mouseLocation
-                    if NSEvent.pressedMouseButtons & 1 != 0 && DropCatcher.shared.dragActive && self.inDragOpenZone(now) { return }
-                    if !self.islandRect(padding: 18).contains(now) { self.collapse() }
+                    guard self.pointerAwayFromOpenIsland() else { self.collapseWork = nil; return }
+                    let confirm = DispatchWorkItem { [weak self] in
+                        guard let self else { return }
+                        self.collapseWork = nil
+                        if self.model.expanded, self.pointerAwayFromOpenIsland() { self.collapse() }
+                    }
+                    self.collapseWork = confirm
+                    DispatchQueue.main.asyncAfter(deadline: .now() + Self.exitConfirmInterval, execute: confirm)
                 }
                 collapseWork = work
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.35, execute: work)

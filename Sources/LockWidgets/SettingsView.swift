@@ -101,22 +101,10 @@ enum SettingsPage: String, CaseIterable, Identifiable {
         }
     }
 
-    static let groups: [(String, [SettingsPage])] = [
-        ("", [.general]),
-        ("Notifications", [.battery, .connectivity, .focus, .display, .sound]),
-        ("Live Activities", [.nowPlaying, .calendar, .notch]),
-        ("Lock Screen", [.lockScreen, .widgets, .placement, .appearance]),
-        ("Live Data", [.weather, .batteries]),
-        ("Connected", [.integrations, .link]),
-    ]
-}
-
-final class SettingsNavigation: ObservableObject {
-    static let shared = SettingsNavigation()
-    @Published var page: SettingsPage? = .notch
 }
 
 /// The sidebar: a few sections, each with tabs for its pages (keeps the old pages for deep links).
+/// Tab names come from the search index, so search breadcrumbs and tabs always agree.
 struct SettingsSection: Identifiable {
     let title: String
     let symbol: String
@@ -126,20 +114,36 @@ struct SettingsSection: Identifiable {
     var id: String { title }
     var head: SettingsPage { pages[0].0 }
 
-    static let all: [SettingsSection] = [
-        .init(title: "General", symbol: "gearshape.fill", color: .gray, subtitle: "Startup, sounds and reset.",
-              pages: [(.general, "General")]),
-        .init(title: "Island", symbol: "capsule.tophalf.filled", color: .black, subtitle: "How the island opens and plays music.",
-              pages: [(.notch, "Behaviour"), (.nowPlaying, "Now Playing")]),
-        .init(title: "Activities", symbol: "bolt.badge.clock.fill", color: .orange, subtitle: "Alerts that pop up in the island.",
-              pages: [(.battery, "Battery"), (.connectivity, "Devices"), (.focus, "Focus"), (.sound, "Sound"),
-                      (.display, "Display"), (.calendar, "Calendar"), (.timing, "Timing")]),
-        .init(title: "Notifications & Apps", symbol: "app.badge.fill", color: .red, subtitle: "Notifications, replies and Spotify.",
-              pages: [(.integrations, "Notifications & Apps"), (.link, "Notch Link")]),
-        .init(title: "Lock Screen", symbol: "lock.fill", color: .indigo, subtitle: "Widgets and player on the lock screen.",
-              pages: [(.lockScreen, "Lock Screen"), (.placement, "Layout")]),
-        .init(title: "Widgets", symbol: "square.grid.2x2.fill", color: .blue, subtitle: "Choose widgets and their look.",
-              pages: [(.widgets, "Widgets"), (.appearance, "Theme"), (.weather, "Weather"), (.batteries, "Batteries")]),
+    private init(_ title: String, symbol: String, color: Color, subtitle: String) {
+        self.title = title
+        self.symbol = symbol
+        self.color = color
+        self.subtitle = subtitle
+        self.pages = SettingsSearchIndex.tabs(inSection: title).compactMap { tab in
+            SettingsPage(rawValue: tab.id).map { ($0, tab.title) }
+        }
+    }
+
+    static let general = SettingsSection("General", symbol: "gearshape.fill", color: .gray,
+                                         subtitle: "Startup, sounds, updates and backup.")
+    static let island = SettingsSection("Island", symbol: "capsule.tophalf.filled", color: .blue,
+                                        subtitle: "How the island opens and plays music.")
+    static let activities = SettingsSection("Activities", symbol: "bolt.badge.clock.fill", color: .orange,
+                                            subtitle: "Alerts that pop up in the island.")
+    static let apps = SettingsSection("Notifications & Apps", symbol: "app.badge.fill", color: .red,
+                                      subtitle: "Notifications, replies, Spotify and your other Macs.")
+    static let lockScreen = SettingsSection("Lock Screen", symbol: "lock.fill", color: .indigo,
+                                            subtitle: "Widgets and player on the lock screen.")
+    static let widgets = SettingsSection("Widgets", symbol: "square.grid.2x2.fill", color: .teal,
+                                         subtitle: "Choose widgets and their look.")
+
+    static let all: [SettingsSection] = [general, island, activities, apps, lockScreen, widgets]
+
+    /// Sidebar groups, System Settings style.
+    static let groups: [(String, [SettingsSection])] = [
+        ("", [general]),
+        ("In the Notch", [island, activities, apps]),
+        ("On the Lock Screen", [lockScreen, widgets]),
     ]
 
     static func containing(_ page: SettingsPage) -> SettingsSection {
@@ -149,44 +153,86 @@ struct SettingsSection: Identifiable {
 
 struct SettingsView: View {
     @ObservedObject private var nav = SettingsNavigation.shared
+    @ObservedObject private var badges = NewBadges.shared
+    @StateObject private var search = SettingsSearchModel()
 
     var body: some View {
         NavigationSplitView {
-            List(selection: Binding<String?>(
-                get: { SettingsSection.containing(nav.page ?? .notch).id },
-                set: { id in
-                    if let section = SettingsSection.all.first(where: { $0.id == id }) { nav.page = section.head }
-                }
-            )) {
-                ForEach(SettingsSection.all) { section in
-                    HStack(spacing: 10) {
-                        Image(systemName: section.symbol)
-                            .font(.system(size: 13, weight: .semibold))
-                            .foregroundStyle(.white)
-                            .frame(width: 26, height: 26)
-                            .background(RoundedRectangle(cornerRadius: 7, style: .continuous).fill(section.color.gradient))
-                        Text(section.title).font(.system(size: 14))
-                    }
-                    .padding(.vertical, 3)
-                    .tag(section.id)
+            sidebar
+        } detail: {
+            detail
+        }
+        .searchable(text: $search.query, placement: .sidebar, prompt: "Search")
+        .onSubmit(of: .search) {
+            if let first = search.results.first { pick(first) }
+        }
+        .frame(minWidth: 700, minHeight: 500)
+    }
+
+    private func pick(_ entry: SettingsSearchEntry) {
+        search.picked = entry.id
+        nav.reveal(entry)
+    }
+
+    private var sidebar: some View {
+        let results = search.isActive ? search.results : []
+        return List(selection: Binding<String?>(
+            get: {
+                if search.isActive { return search.picked.map { "result:" + $0 } }
+                return SettingsSection.containing(nav.page ?? .notch).id
+            },
+            set: { tag in
+                guard let tag else { return }
+                if tag.hasPrefix("result:") {
+                    if let entry = SettingsSearchIndex.entry(id: String(tag.dropFirst("result:".count))) { pick(entry) }
+                } else if let section = SettingsSection.all.first(where: { $0.id == tag }) {
+                    nav.page = section.head
                 }
             }
-            .listStyle(.sidebar)
-            .environment(\.defaultMinListRowHeight, 40)
-            .navigationSplitViewColumnWidth(min: 220, ideal: 235, max: 270)
-        } detail: {
-            let page = nav.page ?? .notch
-            let section = SettingsSection.containing(page)
-            VStack(spacing: 0) {
-                SectionHeader(section: section)
-                if section.pages.count > 1 {
-                    Picker("", selection: Binding(get: { page }, set: { nav.page = $0 })) {
-                        ForEach(section.pages, id: \.0) { Text($0.1).tag($0.0) }
+        )) {
+            if search.isActive {
+                if results.isEmpty {
+                    Text("No Results").foregroundStyle(.secondary)
+                } else {
+                    ForEach(results) { entry in
+                        SearchResultRow(entry: entry).tag("result:" + entry.id)
                     }
-                    .pickerStyle(.segmented)
-                    .labelsHidden()
-                    .padding(.horizontal, 24)
-                    .padding(.top, 8)
+                }
+            } else {
+                ForEach(SettingsSection.groups, id: \.0) { group in
+                    Section {
+                        ForEach(group.1) { section in
+                            HStack(spacing: 8) {
+                                SettingsIconTile(symbol: section.symbol, color: section.color)
+                                Text(section.title).font(.system(size: 13)).lineLimit(1)
+                                Spacer(minLength: 4)
+                                if badges.isNew(section) { NewBadge() }
+                            }
+                            .padding(.vertical, 1)
+                            .tag(section.id)
+                        }
+                    } header: {
+                        if !group.0.isEmpty { Text(group.0) }
+                    }
+                }
+            }
+        }
+        .listStyle(.sidebar)
+        .environment(\.defaultMinListRowHeight, 30)
+        .navigationSplitViewColumnWidth(min: 210, ideal: 228, max: 260)
+    }
+
+    private var detail: some View {
+        let page = nav.page ?? .notch
+        let section = SettingsSection.containing(page)
+        return ScrollViewReader { proxy in
+            VStack(spacing: 0) {
+                SectionHeader(section: section, page: page)
+                if section.pages.count > 1 {
+                    SettingsTabBar(pages: section.pages, selection: page) { nav.page = $0 }
+                        .padding(.horizontal, 20)
+                        .padding(.top, 4)
+                        .padding(.bottom, 2)
                 }
                 Group {
                 switch page {
@@ -211,70 +257,49 @@ struct SettingsView: View {
                 }
                 }
             }
-            .frame(minWidth: 480, maxWidth: .infinity, maxHeight: .infinity)
-            .navigationTitle(section.title)
+            .onChange(of: nav.scrollRequest) { _, request in
+                guard let request else { return }
+                DispatchQueue.main.asyncAfter(deadline: .now() + request.delay) {
+                    MainActor.assumeIsolated {
+                        withAnimation(.easeInOut(duration: 0.45)) { proxy.scrollTo(request.anchor, anchor: .center) }
+                        SettingsNavigation.shared.flash(request.anchor)
+                    }
+                }
+            }
         }
-        .frame(minWidth: 700, minHeight: 500)
+        .frame(minWidth: 480, maxWidth: .infinity, maxHeight: .infinity)
+        .navigationTitle(section.title)
+        .onAppear { badges.markSeen(page) }
+        .onChange(of: nav.page) { _, shown in
+            if let shown { badges.markSeen(shown) }
+        }
     }
 }
 
+/// Section tile, name and a one-line summary, with a reset for the tab on show.
 private struct SectionHeader: View {
     let section: SettingsSection
+    let page: SettingsPage
+
     var body: some View {
         HStack(spacing: 12) {
-            Image(systemName: section.symbol)
-                .font(.system(size: 18, weight: .semibold))
-                .foregroundStyle(.white)
-                .frame(width: 38, height: 38)
-                .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(section.color.gradient))
-                .shadow(color: section.color.opacity(0.3), radius: 5, y: 2)
-            VStack(alignment: .leading, spacing: 2) {
+            SettingsIconTile(symbol: section.symbol, color: section.color, size: 34)
+            VStack(alignment: .leading, spacing: 1) {
                 Text(section.title).font(.title3.weight(.semibold))
                 Text(section.subtitle).font(.callout).foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
             Spacer()
+            if SettingsPageReset.canReset(page) {
+                let title = section.pages.first { $0.0 == page }?.1 ?? section.title
+                Button("Reset…") { SettingsPageReset.confirmAndReset(page, title: title) }
+                    .controlSize(.small)
+                    .help("Put the options on \(title) back to their defaults")
+            }
         }
         .padding(.horizontal, 24)
-        .padding(.top, 16)
+        .padding(.top, 14)
         .padding(.bottom, 6)
-    }
-}
-
-private struct PageHeader: View {
-    let page: SettingsPage
-    var body: some View {
-        HStack(spacing: 14) {
-            Image(systemName: page.symbol)
-                .font(.system(size: 14, weight: .semibold))
-                .foregroundStyle(.white)
-                .frame(width: 30, height: 30)
-                .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(page.color.gradient))
-            VStack(alignment: .leading, spacing: 0) {
-                Text(page.title).font(.headline)
-                Text(page.subtitle).font(.caption).foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            Spacer()
-        }
-        .padding(.horizontal, 22)
-        .padding(.top, 10)
-        .padding(.bottom, 4)
-    }
-}
-
-private struct SidebarRow: View {
-    let page: SettingsPage
-    var body: some View {
-        Label {
-            Text(page.title)
-        } icon: {
-            Image(systemName: page.symbol)
-                .font(.system(size: 10, weight: .semibold))
-                .foregroundStyle(.white)
-                .frame(width: 20, height: 20)
-                .background(RoundedRectangle(cornerRadius: 5, style: .continuous).fill(page.color.gradient))
-        }
     }
 }
 
@@ -610,6 +635,7 @@ private struct WidgetsTab: View {
 
             Section {
                 ForEach($settings.config.widgets) { $entry in
+                    let first = entry.id == settings.config.widgets.first?.id
                     HStack(spacing: 12) {
                         Image(systemName: entry.kind.symbol)
                             .font(.system(size: 14, weight: .semibold))
@@ -631,6 +657,7 @@ private struct WidgetsTab: View {
                         Toggle("", isOn: $entry.enabled).labelsHidden().toggleStyle(.switch)
                     }
                     .padding(.vertical, 2)
+                    .settingsAnchor("widgets.list", active: first)
                 }
                 .onMove { settings.config.widgets.move(fromOffsets: $0, toOffset: $1) }
             } header: {
@@ -659,13 +686,17 @@ private struct InfoStripSettings: View {
     var body: some View {
         Section {
             Toggle("Show info strip", isOn: $settings.config.infoStripEnabled)
+                .settingsAnchor("strip.show")
             if settings.config.infoStripEnabled {
                 Picker("Style", selection: $settings.config.infoStripStyle) {
                     ForEach(InfoStripStyle.allCases) { Text($0.title).tag($0) }
                 }
                 .pickerStyle(.segmented)
+                .settingsAnchor("strip.style")
                 Toggle("Colour by value", isOn: $settings.config.infoStripTinted)
+                    .settingsAnchor("strip.tint")
                 ForEach($settings.config.infoStripItems) { $entry in
+                    let first = entry.id == settings.config.infoStripItems.first?.id
                     HStack(spacing: 12) {
                         Image(systemName: entry.item.symbol)
                             .font(.system(size: 14, weight: .semibold))
@@ -678,6 +709,7 @@ private struct InfoStripSettings: View {
                         Toggle("", isOn: $entry.enabled).labelsHidden().toggleStyle(.switch)
                     }
                     .padding(.vertical, 1)
+                    .settingsAnchor("strip.items", active: first)
                 }
                 .onMove { from, to in
                     withAnimation(.spring(response: 0.35, dampingFraction: 0.85)) {
@@ -688,7 +720,7 @@ private struct InfoStripSettings: View {
         } header: {
             Text("Info strip")
         } footer: {
-            Text("Weather, batteries, air quality, sunrise and your next event above the widgets, as small gauges or one line. Drag rows or use the arrows to reorder.")
+            Text("Weather, batteries, air quality, sunrise and your next event above the widgets. Drag rows or use the arrows to reorder.")
         }
     }
 
@@ -728,6 +760,7 @@ private struct PlacementTab: View {
                     Text("Free").tag(true)
                 }
                 .pickerStyle(.segmented)
+                .settingsAnchor("layout.arrangement")
                 if settings.config.freeLayout {
                     Button("Reset widget positions") {
                         withAnimation(.spring(response: 0.4, dampingFraction: 0.8)) {
@@ -735,6 +768,7 @@ private struct PlacementTab: View {
                             settings.config.playerPlacement = nil
                         }
                     }
+                    .settingsAnchor("layout.resetPositions")
                 }
             } header: {
                 Text("Arrangement")
@@ -754,6 +788,7 @@ private struct PlacementTab: View {
                     }
                 }
                 .padding(.vertical, 4)
+                .settingsAnchor("layout.quick")
             }
 
             Section {
@@ -764,6 +799,7 @@ private struct PlacementTab: View {
                         Button("Move under widgets") { settings.config.playerPlacement = nil }
                     }
                 }
+                .settingsAnchor("layout.player")
             } header: {
                 Text("Music player")
             } footer: {
@@ -771,29 +807,24 @@ private struct PlacementTab: View {
             }
 
             Section("Fine-tune") {
-                LabeledContent("Horizontal") {
-                    Slider(value: settings.groupAxis(\.x), in: 0.02...0.98)
-                }
-                LabeledContent("Vertical") {
-                    Slider(value: settings.groupAxis(\.y), in: 0.02...0.98)
-                }
+                SliderRow(title: "Horizontal", value: settings.groupAxis(\.x), range: 0.02...0.98, format: SliderRow.percent)
+                    .settingsAnchor("layout.horizontal")
+                SliderRow(title: "Vertical", value: settings.groupAxis(\.y), range: 0.02...0.98, format: SliderRow.percent)
+                    .settingsAnchor("layout.vertical")
                 Toggle("Automatic size", isOn: $settings.config.lockScreenAutoSize)
+                    .settingsAnchor("layout.autoSize")
                 if !settings.config.lockScreenAutoSize {
-                    LabeledContent("Size") {
-                        HStack {
-                            Slider(value: $settings.config.lockScreenScale, in: 0.6...2.0, step: 0.05)
-                            Text("\(Int(settings.config.lockScreenScale * 100))%").monospacedDigit().frame(width: 44, alignment: .trailing)
-                        }
-                    }
+                    SliderRow(title: "Size", value: $settings.config.lockScreenScale, range: 0.6...2.0, step: 0.05, format: SliderRow.percent)
+                        .settingsAnchor("layout.size")
                 }
-                LabeledContent("Spacing") {
-                    Slider(value: $settings.config.spacing, in: 4...44, step: 1)
-                }
+                SliderRow(title: "Spacing", value: $settings.config.spacing, range: 4...44, step: 1, format: SliderRow.points)
+                    .settingsAnchor("layout.spacing")
             }
 
             Section {
                 Button("Open full-screen preview") { AppActions.shared.showLockPreview() }
                 Button("Test on lock screen") { AppActions.shared.previewLockScreen() }
+                    .settingsAnchor("layout.test")
             } footer: {
                 Text("The test shows your widgets on the real lock screen for 6 seconds.")
             }
@@ -815,48 +846,53 @@ private struct AppearanceTab: View {
                     ForEach(VisualStyle.allCases) { Text($0.title).tag($0) }
                 }
                 .pickerStyle(.segmented)
+                .settingsAnchor("theme.style")
                 Toggle("Use gauges for all widgets", isOn: $settings.config.allGauges)
-                LabeledContent("Gauge thickness") {
-                    Slider(value: $settings.config.gaugeLineWidth, in: 3...10, step: 0.5)
-                }
+                    .settingsAnchor("theme.allGauges")
+                SliderRow(title: "Gauge thickness", value: $settings.config.gaugeLineWidth, range: 3...10, step: 0.5, format: SliderRow.points)
+                    .settingsAnchor("theme.gaugeWidth")
                 if settings.config.visualStyle == .glass {
                     Picker("Glass finish", selection: $settings.config.glassFinish) {
                         Text("Clear").tag("clear"); Text("Liquid").tag("regular"); Text("Tinted").tag("tinted")
                         Text("Dark").tag("dark"); Text("Light").tag("light")
                     }
                     .pickerStyle(.segmented)
+                    .settingsAnchor("theme.glassFinish")
                     if ["dark", "light"].contains(settings.config.glassFinish) {
-                        LabeledContent("Glass strength") {
-                            Slider(value: $settings.config.glassStrength, in: 0...1)
-                        }
+                        SliderRow(title: "Glass strength", value: $settings.config.glassStrength, range: 0...1, format: SliderRow.percent)
+                            .settingsAnchor("theme.glassStrength")
                     }
                 }
                 if settings.config.visualStyle == .floating {
                     Picker("Text and icons", selection: $settings.config.glyphTheme) {
                         ForEach(GlyphTheme.allCases) { Text($0.title).tag($0) }
                     }
+                    .settingsAnchor("theme.glyphs")
                 } else {
                     Picker("Card", selection: $settings.config.cardStyle) {
                         ForEach(CardStyle.allCases) { Text($0.title).tag($0) }
                     }
-                    LabeledContent("Corner radius") {
-                        Slider(value: $settings.config.cornerRadius, in: 8...36, step: 1)
-                    }
+                    .settingsAnchor("theme.card")
+                    SliderRow(title: "Corner radius", value: $settings.config.cornerRadius, range: 8...36, step: 1, format: SliderRow.points)
+                        .settingsAnchor("theme.radius")
                 }
             }
             Section {
                 Picker("Gauge colour", selection: $settings.config.gaugeTint) {
                     ForEach(GaugeTint.allCases) { Text($0.title).tag($0) }
                 }
+                .settingsAnchor("theme.gaugeTint")
                 Picker("Accent", selection: $settings.config.accentSource) {
                     ForEach(AccentSource.allCases) { Text($0.title).tag($0) }
                 }
                 .pickerStyle(.segmented)
+                .settingsAnchor("theme.accent")
                 if settings.config.accentSource == .custom {
                     ColorPicker("Custom accent", selection: Binding(
                         get: { Color(hex: settings.config.accentHex) ?? .blue },
                         set: { settings.config.accentHex = $0.hexString }
                     ), supportsOpacity: false)
+                    .settingsAnchor("theme.customAccent")
                 } else {
                     LabeledContent("System accent") {
                         Circle().fill(store.systemAccent).frame(width: 16, height: 16)
@@ -869,6 +905,7 @@ private struct AppearanceTab: View {
             }
             Section {
                 Toggle("24-hour time", isOn: $settings.config.use24Hour)
+                    .settingsAnchor("theme.24h")
             } header: {
                 Text("Time")
             } footer: {
@@ -901,6 +938,7 @@ private struct WeatherTab: View {
                     ForEach(LocationMode.allCases) { Text($0.title).tag($0) }
                 }
                 .pickerStyle(.segmented)
+                .settingsAnchor("weather.location")
                 if settings.config.locationMode == .city {
                     HStack {
                         TextField("City", text: $draft.text, prompt: Text("e.g. Pune"))
@@ -908,8 +946,10 @@ private struct WeatherTab: View {
                         Button("Set") { settings.config.city = draft.text }
                             .disabled(draft.text.trimmingCharacters(in: .whitespaces).isEmpty || draft.text == settings.config.city)
                     }
+                    .settingsAnchor("weather.city")
                 }
                 Toggle("Show place name", isOn: $settings.config.showLocationName)
+                    .settingsAnchor("weather.placeName")
             } header: {
                 Text("Location")
             } footer: {
@@ -922,11 +962,13 @@ private struct WeatherTab: View {
                     ForEach(TemperatureUnit.allCases) { Text($0.symbol).tag($0) }
                 }
                 .pickerStyle(.segmented)
+                .settingsAnchor("weather.unit")
                 Button("Use system setting (\(Config.systemUnit.symbol))") { settings.config.unit = Config.systemUnit }
                     .disabled(settings.config.unit == Config.systemUnit)
                 Picker("Refresh every", selection: $settings.config.weatherRefreshMinutes) {
                     ForEach([5, 10, 15, 20, 30, 45, 60], id: \.self) { Text("\($0) min").tag($0) }
                 }
+                .settingsAnchor("weather.refresh")
             } header: {
                 Text("Units and refresh")
             } footer: {
@@ -953,6 +995,7 @@ private struct WeatherTab: View {
                 }
                 Button(store.isFetchingWeather ? "Refreshing…" : "Refresh now") { store.refreshWeather() }
                     .disabled(store.isFetchingWeather)
+                    .settingsAnchor("weather.refreshNow")
             } header: {
                 Text("Live data")
             } footer: {
@@ -974,11 +1017,15 @@ private struct BatteriesTab: View {
         Form {
             Section {
                 Toggle("Show percentage", isOn: $settings.config.showPercentText)
+                    .settingsAnchor("batt.percent")
                 Toggle("Show time remaining", isOn: $settings.config.showTimeRemaining)
+                    .settingsAnchor("batt.timeRemaining")
                 Toggle("Show both AirPods as one", isOn: $settings.config.combineEarbuds)
+                    .settingsAnchor("batt.combine")
                 Picker("Turn red below", selection: $settings.config.lowBatteryThreshold) {
                     ForEach([5, 10, 15, 20, 25, 30, 40, 50], id: \.self) { Text("\($0)%").tag($0) }
                 }
+                .settingsAnchor("batt.red")
             } header: {
                 Text("Display")
             } footer: {
@@ -991,7 +1038,7 @@ private struct BatteriesTab: View {
                     Text("This Mac has no battery.").foregroundStyle(.secondary)
                 }
             }
-            Section("Connected devices") {
+            Section {
                 if store.peripherals.isEmpty {
                     Text("No devices with a battery are connected.")
                         .foregroundStyle(.secondary)
@@ -1009,6 +1056,11 @@ private struct BatteriesTab: View {
                     }
                 }
                 Button("Rescan devices") { store.refreshPeripherals() }
+                    .settingsAnchor("batt.devices")
+            } header: {
+                Text("Connected devices")
+            } footer: {
+                Text("Turn a device off to hide it from the widgets.")
             }
         }
         .formStyle(.grouped)
@@ -1025,8 +1077,11 @@ private struct LockScreenTab: View {
         Form {
             Section {
                 Toggle("Show widgets", isOn: $settings.config.lockScreenWidgets)
+                    .settingsAnchor("lock.widgets")
                 Toggle("Show music player", isOn: $settings.config.lockScreenPlayer)
+                    .settingsAnchor("lock.player")
                 Toggle("Show on all displays", isOn: $settings.config.allDisplays)
+                    .settingsAnchor("lock.allDisplays")
                 LabeledContent("Status") {
                     Group {
                         if let problem = overlay.lastProblem {
@@ -1041,6 +1096,7 @@ private struct LockScreenTab: View {
                     .fixedSize(horizontal: false, vertical: true)
                 }
                 Button("Preview for 6 seconds") { AppActions.shared.previewLockScreen() }
+                    .settingsAnchor("lock.test")
             } header: {
                 Text("Lock screen")
             } footer: {
@@ -1051,14 +1107,19 @@ private struct LockScreenTab: View {
                 Picker("Side buttons", selection: $settings.config.lockPlayerSkip) {
                     ForEach(PlayerSkipMode.allCases) { Text($0.title).tag($0) }
                 }
+                .settingsAnchor("lock.sideButtons")
                 Toggle("Like button", isOn: $settings.config.lockPlayerShowLike)
+                    .settingsAnchor("lock.like")
                 Toggle("Audio output button", isOn: $settings.config.lockPlayerShowOutput)
+                    .settingsAnchor("lock.output")
                 Toggle("Open large", isOn: $settings.config.lockPlayerOpensLarge)
+                    .settingsAnchor("lock.large")
                 Toggle("Tilt artwork toward the pointer", isOn: $settings.config.lockPlayerTilt)
+                    .settingsAnchor("lock.tilt")
             } header: {
                 Text("Music player")
             } footer: {
-                Text("Click the artwork to switch between compact and large. Like uses each app's own button: Favourite in Music, Liked Songs in Spotify, Like in YouTube Music.")
+                Text("Click the artwork to switch between compact and large. Like uses each app's own button.")
             }
             .disabled(!settings.config.lockScreenPlayer)
 
@@ -1066,6 +1127,7 @@ private struct LockScreenTab: View {
                 PlacementEditor(interactive: false)
                     .frame(maxHeight: 320)
                 Button("Open full-screen preview") { AppActions.shared.showLockPreview() }
+                    .settingsAnchor("lock.fullPreview")
             } header: {
                 Text("Preview")
             } footer: {
@@ -1074,6 +1136,7 @@ private struct LockScreenTab: View {
 
             Section {
                 Toggle("Draw widgets on wallpaper", isOn: $settings.config.wallpaperMode)
+                    .settingsAnchor("lock.wallpaper")
                 if settings.config.wallpaperMode {
                     Button("Update now") { AppActions.shared.rebakeWallpaper() }
                 }
@@ -1110,10 +1173,12 @@ private struct GeneralTab: View {
                     Spacer()
                     Button("Show Welcome") { OnboardingController.shared.show() }
                 }
+                .settingsAnchor("general.welcome")
             }
             UpdatesSection()
             Section {
                 Toggle("Haptic feedback", isOn: $settings.config.notchHaptics)
+                    .settingsAnchor("general.haptics")
             } header: {
                 Text("Feedback")
             } footer: {
@@ -1133,6 +1198,7 @@ private struct GeneralTab: View {
                         login.enabled = SMAppService.mainApp.status == .enabled
                     }
                 ))
+                .settingsAnchor("general.login")
                 if let message = login.error {
                     Text(message).font(.caption).foregroundStyle(.red)
                         .fixedSize(horizontal: false, vertical: true)
@@ -1144,19 +1210,24 @@ private struct GeneralTab: View {
             }
             Section {
                 Toggle("Play lock and unlock sounds", isOn: $settings.config.lockSounds)
+                    .settingsAnchor("general.lockSounds")
                 if settings.config.lockSounds {
                     Picker("Lock sound", selection: $settings.config.lockSoundName) {
                         ForEach(SystemSounds.names, id: \.self) { Text($0).tag($0) }
                     }
+                    .settingsAnchor("general.lockSound")
                     Picker("Unlock sound", selection: $settings.config.unlockSoundName) {
                         ForEach(SystemSounds.names, id: \.self) { Text($0).tag($0) }
                     }
+                    .settingsAnchor("general.unlockSound")
                     LabeledContent("Custom lock sound") {
                         SoundFileButton(path: $settings.config.customLockSoundPath)
                     }
+                    .settingsAnchor("general.customLock")
                     LabeledContent("Custom unlock sound") {
                         SoundFileButton(path: $settings.config.customUnlockSoundPath)
                     }
+                    .settingsAnchor("general.customUnlock")
                     HStack {
                         Button("Play lock") { SystemSounds.play(settings.config.lockSoundName, customPath: settings.config.customLockSoundPath) }
                         Button("Play unlock") { SystemSounds.play(settings.config.unlockSoundName, customPath: settings.config.customUnlockSoundPath) }
@@ -1169,12 +1240,28 @@ private struct GeneralTab: View {
                      ? "Also plays when the battery is low. Custom sounds can be any audio file."
                      : "Also plays when the battery is low.")
             }
+            Section {
+                LabeledContent("Export settings") {
+                    Button("Export…") { SettingsBackupActions.export() }
+                }
+                .settingsAnchor("general.export")
+                LabeledContent("Import settings") {
+                    Button("Import…") { SettingsBackupActions.importSettings() }
+                }
+                .settingsAnchor("general.import")
+            } header: {
+                Text("Backup")
+            } footer: {
+                Text("Save your settings to a file to restore later or on another Mac. Sign-ins, Notch Link pairings, shelf files and custom sounds stay on this Mac.")
+            }
             Section("Reset") {
                 Button("Restore default settings", role: .destructive) { settings.resetToDefaults() }
+                    .settingsAnchor("general.reset")
             }
             Section {
                 LabeledContent("Version", value: Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "—")
                 Button("Quit Notch") { NSApp.terminate(nil) }
+                    .settingsAnchor("general.quit")
             }
         }
         .formStyle(.grouped)
@@ -1214,17 +1301,20 @@ private struct NotchSettingsTab: View {
         Form {
             Section {
                 Toggle("Show the island", isOn: $settings.config.notchEnabled)
+                    .settingsAnchor("notch.show")
                 Picker("Open on", selection: $settings.config.notchExpandMode) {
                     ForEach(NotchExpandMode.allCases) { Text($0.title).tag($0) }
                 }
                 .pickerStyle(.segmented)
+                .settingsAnchor("notch.openOn")
                 if settings.config.notchExpandMode == .hover {
-                    LabeledContent("Hover delay") {
-                        Slider(value: $settings.config.hoverDelay, in: 0...0.8, step: 0.05)
-                        Text(String(format: "%.2fs", settings.config.hoverDelay)).monospacedDigit().frame(width: 44)
-                    }
+                    SliderRow(title: "Hover delay", value: $settings.config.hoverDelay, range: 0...0.8, step: 0.05, format: SliderRow.seconds2)
+                        .settingsAnchor("notch.hoverDelay")
                 }
                 Toggle("Haptic feedback", isOn: $settings.config.notchHaptics)
+                    .settingsAnchor("notch.haptics")
+            } footer: {
+                Text("A short hover delay stops the island opening when you head for the menu bar.")
             }
 
             Section {
@@ -1236,9 +1326,11 @@ private struct NotchSettingsTab: View {
                             if on { settings.config.notchPages.append(page.rawValue) }
                         }
                     ))
+                    .settingsAnchor("notch.page." + page.rawValue)
                 }
                 if settings.config.notchPages.contains(NotchPage.shelf.rawValue) {
                     Toggle("Add screenshots to the shelf", isOn: $settings.config.screenshotsToShelf)
+                        .settingsAnchor("notch.screenshots")
                 }
             } header: {
                 Text("Pages")
@@ -1254,53 +1346,63 @@ private struct NotchSettingsTab: View {
                     Text("“Not playing”").tag("notPlaying")
                     Text("Nothing").tag("none")
                 }
+                .settingsAnchor("notch.idle")
                 Picker("While locked", selection: $settings.config.lockedIndicator) {
                     Text("Nothing").tag("none")
                     Text("Small lock").tag("icon")
                     Text("Soft glow").tag("glow")
                 }
+                .settingsAnchor("notch.locked")
                 Toggle("Unlock animation", isOn: settings.activity("unlock"))
+                    .settingsAnchor("notch.unlock")
                 Toggle("Timer finished", isOn: settings.activity("timer"))
+                    .settingsAnchor("notch.timerDone")
             } header: {
                 Text("Idle and locked")
             }
 
             Section {
                 Toggle("Page dots", isOn: $settings.config.notchPageDots)
+                    .settingsAnchor("notch.pageDots")
                 Toggle("Outline on dark wallpapers", isOn: $settings.config.contrastOutline)
+                    .settingsAnchor("notch.outline")
+                    .help("A thin edge so the island stays visible on very dark wallpapers")
                 Toggle("Menu bar icon", isOn: $settings.config.showMenuBarIcon)
+                    .settingsAnchor("notch.menuBarIcon")
             } header: {
                 Text("Look")
             }
 
             Section {
                 Toggle("In full-screen apps", isOn: $settings.config.notchHideInFullscreen)
+                    .settingsAnchor("notch.hideFullscreen")
                 Toggle("In Mission Control", isOn: $settings.config.notchHideInMissionControl)
+                    .settingsAnchor("notch.hideMissionControl")
                 Toggle("In screenshots", isOn: $settings.config.notchHideFromCapture)
+                    .settingsAnchor("notch.hideCapture")
             } header: {
                 Text("Hide the island")
             }
 
             Section {
                 Toggle("Keep the Mac awake", isOn: $settings.config.keepAwake)
+                    .settingsAnchor("notch.keepAwake")
                 Toggle("Hourly chime", isOn: $settings.config.hourlyChime)
+                    .settingsAnchor("notch.chime")
             } header: {
                 Text("Extras")
             }
 
             Section {
-                LabeledContent("Width") {
-                    Slider(value: $settings.config.notchWidthAdjust, in: -40...40, step: 1)
-                    Text("\(Int(settings.config.notchWidthAdjust))").monospacedDigit().frame(width: 32)
-                }
-                LabeledContent("Height") {
-                    Slider(value: $settings.config.notchHeightAdjust, in: -10...10, step: 0.5)
-                    Text(String(format: "%.1f", settings.config.notchHeightAdjust)).monospacedDigit().frame(width: 32)
-                }
+                SliderRow(title: "Width", value: $settings.config.notchWidthAdjust, range: -40...40, step: 1, format: SliderRow.signedPoints)
+                    .settingsAnchor("notch.width")
+                SliderRow(title: "Height", value: $settings.config.notchHeightAdjust, range: -10...10, step: 0.5, format: SliderRow.signedPoints)
+                    .settingsAnchor("notch.height")
                 Button("Reset to real notch size") {
                     settings.config.notchWidthAdjust = 0
                     settings.config.notchHeightAdjust = 0
                 }
+                .settingsAnchor("notch.fitReset")
             } header: {
                 Text("Fit to your notch")
             } footer: {
@@ -1325,6 +1427,7 @@ private struct NotchSettingsTab: View {
                     tryButton("Open island", "capsule.tophalf.filled") { AppDelegate.shared?.notch?.expand() }
                 }
                 .padding(.vertical, 4)
+                .settingsAnchor("notch.try")
             } header: {
                 Text("Try it")
             } footer: {
@@ -1352,6 +1455,7 @@ private struct IntegrationsTab: View {
         Form {
             Section {
                 Toggle("Show notifications in the island", isOn: $settings.config.mirrorNotifications)
+                    .settingsAnchor("notif.show")
                 if settings.config.mirrorNotifications {
                     LabeledContent("Status") {
                         if notifications.hasAccess {
@@ -1368,16 +1472,17 @@ private struct IntegrationsTab: View {
                         }
                     }
                     Toggle("Show message text", isOn: $settings.config.notificationShowBody)
+                        .settingsAnchor("notif.body")
                     Toggle("Play a sound", isOn: $settings.config.notificationSound)
-                    LabeledContent("Show for") {
-                        Slider(value: $settings.config.notificationSeconds, in: 2...12, step: 1)
-                        Text("\(Int(settings.config.notificationSeconds)) s").monospacedDigit().frame(width: 36)
-                    }
+                        .settingsAnchor("notif.sound")
+                    SliderRow(title: "Show for", value: $settings.config.notificationSeconds, range: 2...12, step: 1, format: SliderRow.seconds1)
+                        .settingsAnchor("notif.duration")
                     Picker("Style", selection: $settings.config.notificationStyle) {
                         Text("Glass").tag("glass"); Text("Clear").tag("clear"); Text("Tinted").tag("tinted")
                         Text("Dark").tag("dark"); Text("Light").tag("light"); Text("Solid").tag("solid")
                     }
                     .pickerStyle(.segmented)
+                    .settingsAnchor("notif.style")
                 }
             } header: {
                 Text("Notifications")
@@ -1388,11 +1493,13 @@ private struct IntegrationsTab: View {
             if settings.config.mirrorNotifications {
                 Section {
                     Toggle("Reply to Messages", isOn: $settings.config.notificationReply)
+                        .settingsAnchor("notif.reply")
                     if settings.config.notificationReply {
                         Picker("When tapped", selection: $settings.config.notificationTapReplies) {
                             Text("Reply here").tag(true)
                             Text("Open Messages").tag(false)
                         }
+                        .settingsAnchor("notif.tap")
                     }
                 } header: {
                     Text("Reply")
@@ -1437,6 +1544,7 @@ private struct IntegrationsTab: View {
                             }
                         }
                     }
+                    .settingsAnchor("notif.apps")
                 } header: {
                     Text("Apps")
                 } footer: {
@@ -1449,6 +1557,7 @@ private struct IntegrationsTab: View {
                 HStack {
                     TextField("Client ID", text: $drafts.spotifyID)
                         .textFieldStyle(.roundedBorder)
+                        .settingsAnchor("spotify.clientID")
                     Button("Save") {
                         drafts.spotifyID = drafts.spotifyID.trimmingCharacters(in: .whitespacesAndNewlines)
                         settings.config.spotifyClientID = drafts.spotifyID
@@ -1482,6 +1591,7 @@ private struct IntegrationsTab: View {
                         NSWorkspace.shared.open(URL(string: "https://developer.spotify.com/dashboard")!)
                     }
                 }
+                .settingsAnchor("spotify.connect")
                 LabeledContent("Status") {
                     Text(spotify.busyUntil != nil ? "Busy, likes paused for a few minutes" : spotify.status)
                         .multilineTextAlignment(.trailing)
@@ -1495,6 +1605,7 @@ private struct IntegrationsTab: View {
 
             Section {
                 Toggle("Match likes across releases", isOn: $settings.config.spotifyMatchReleases)
+                    .settingsAnchor("spotify.matchReleases")
             } footer: {
                 Text("Reads your Liked Songs once a day. Leave off unless likes go missing.")
             }
@@ -1550,11 +1661,39 @@ private struct DurationRow: View {
     var range: ClosedRange<Double> = 1...10
     @EnvironmentObject private var settings: AppSettings
     var body: some View {
-        let binding = settings.duration(group)
-        LabeledContent("Show for") {
-            HStack {
-                Slider(value: binding, in: range, step: 0.5)
-                Text(String(format: "%.1f s", binding.wrappedValue)).monospacedDigit().frame(width: 46, alignment: .trailing)
+        SliderRow(title: "Show for", value: settings.duration(group), range: range, step: 0.5, format: SliderRow.seconds1)
+    }
+}
+
+/// One slider row laid out the same everywhere: label, slider, value on the right.
+struct SliderRow: View {
+    let title: String
+    @Binding var value: Double
+    let range: ClosedRange<Double>
+    var step: Double? = nil
+    let format: (Double) -> String
+
+    static let seconds1: (Double) -> String = { String(format: "%.1f s", $0) }
+    static let seconds2: (Double) -> String = { String(format: "%.2f s", $0) }
+    static let percent: (Double) -> String = { "\(Int(($0 * 100).rounded()))%" }
+    static let points: (Double) -> String = { $0.rounded() == $0 ? "\(Int($0)) pt" : String(format: "%.1f pt", $0) }
+    static let signedPoints: (Double) -> String = { v in
+        let text = v.rounded() == v ? "\(Int(abs(v)))" : String(format: "%.1f", abs(v))
+        return v > 0 ? "+\(text)" : v < 0 ? "−\(text)" : "0"
+    }
+
+    var body: some View {
+        LabeledContent(title) {
+            HStack(spacing: 8) {
+                if let step {
+                    Slider(value: $value, in: range, step: step)
+                } else {
+                    Slider(value: $value, in: range)
+                }
+                Text(format(value))
+                    .monospacedDigit()
+                    .foregroundStyle(.secondary)
+                    .frame(width: 48, alignment: .trailing)
             }
         }
     }
@@ -1566,12 +1705,17 @@ private struct BatteryActivityPage: View {
         Form {
             Section {
                 Toggle("Charging and unplugging", isOn: settings.activity("charging"))
+                    .settingsAnchor("battery.charging")
                 Toggle("Low battery warning", isOn: settings.activity("lowBattery"))
+                    .settingsAnchor("battery.low")
                 Picker("Warn below", selection: $settings.config.lowBatteryThreshold) {
                     ForEach([5, 10, 15, 20, 25, 30, 40, 50], id: \.self) { Text("\($0)%").tag($0) }
                 }
+                .settingsAnchor("battery.warnBelow")
                 Toggle("Low Power Mode", isOn: $settings.config.lowPowerActivity)
+                    .settingsAnchor("battery.lowPower")
                 DurationRow(group: "battery")
+                    .settingsAnchor("battery.duration")
             }
             Section {
                 Picker("Sound", selection: $settings.config.chargingSound) {
@@ -1579,11 +1723,13 @@ private struct BatteryActivityPage: View {
                     Divider()
                     ForEach(ChargingSound.choices, id: \.self) { Text($0).tag($0) }
                 }
+                .settingsAnchor("battery.sound")
                 Picker("Animation", selection: $settings.config.chargingAnimation) {
                     Text("Classic").tag("classic")
                     Text("Fill").tag("fill")
                     Text("Pulse").tag("pulse")
                 }
+                .settingsAnchor("battery.animation")
                 Button("Preview") {
                     let level = min(99, WidgetStore.shared.mac?.level ?? 80)
                     let model = NotchModel.shared
@@ -1595,6 +1741,7 @@ private struct BatteryActivityPage: View {
                         ChargingSound.play(AppSettings.shared.config.chargingSound, preview: true)
                     }
                 }
+                .settingsAnchor("battery.preview")
             } header: {
                 Text("Plugging in")
             } footer: {
@@ -1611,8 +1758,11 @@ private struct ConnectivityPage: View {
         Form {
             Section {
                 Toggle("Show connected devices", isOn: settings.activity("devices"))
+                    .settingsAnchor("devices.show")
                 Toggle("Low battery alerts", isOn: $settings.config.accessoryBatteryAlerts)
+                    .settingsAnchor("devices.lowAlerts")
                 DurationRow(group: "devices")
+                    .settingsAnchor("devices.duration")
             } footer: {
                 Text("Shows AirPods and other Bluetooth devices with their battery when they connect, and once when one drops to 20% and 10%.")
             }
@@ -1628,6 +1778,7 @@ private struct FocusPage: View {
         Form {
             Section {
                 Toggle("Show Focus changes", isOn: settings.activity("focus"))
+                    .settingsAnchor("focus.show")
                 if !focus.hasAccess {
                     LabeledContent("Status") {
                         Text("Needs Full Disk Access").foregroundStyle(.orange)
@@ -1639,6 +1790,7 @@ private struct FocusPage: View {
                     }
                 }
                 DurationRow(group: "focus", range: 1...6)
+                    .settingsAnchor("focus.duration")
             } footer: {
                 if !focus.hasAccess {
                     Text("macOS keeps Focus in a protected folder. Turn on Notch in Privacy & Security › Full Disk Access to see Focus changes. Nothing leaves your Mac.")
@@ -1646,8 +1798,10 @@ private struct FocusPage: View {
             }
             Section {
                 Toggle("Hold notifications in Focus", isOn: $settings.config.respectFocus)
+                    .settingsAnchor("focus.hold")
                 if settings.config.respectFocus {
                     Toggle("Also hold song and calendar peeks", isOn: $settings.config.focusHoldsPeeks)
+                        .settingsAnchor("focus.holdPeeks")
                 }
                 LabeledContent("Right now") {
                     Text(!focus.hasAccess ? "Unknown" : focus.active ? "\(focus.modeName) is on" : "No Focus")
@@ -1671,6 +1825,7 @@ private struct HUDReplaceSection: View {
     var body: some View {
         Section {
             Toggle("Replace the system pop-up", isOn: $settings.config.replaceSystemHUD)
+                .settingsAnchor("hud.replace")
             if settings.config.replaceSystemHUD {
                 LabeledContent("Status") {
                     if trust.trusted {
@@ -1703,15 +1858,21 @@ private struct SoundPage: View {
         Form {
             Section {
                 Toggle("Show volume in the island", isOn: settings.activity("volume"))
+                    .settingsAnchor("sound.show")
                 Toggle("Show percentage", isOn: $settings.config.hudShowsPercent)
+                    .settingsAnchor("sound.percent")
                 Toggle("Show output device", isOn: $settings.config.hudShowsDevice)
+                    .settingsAnchor("sound.device")
                 Picker("Bar style", selection: $settings.config.hudStyle) {
                     Text("Level colour").tag("level"); Text("Gradient").tag("gradient"); Text("Glow").tag("glow")
                     Text("Plain").tag("plain"); Text("Segments").tag("segments")
                 }
                 .pickerStyle(.segmented)
+                .settingsAnchor("sound.barStyle")
                 Toggle("Use accent colour", isOn: $settings.config.hudUsesAccent)
+                    .settingsAnchor("sound.accent")
                 DurationRow(group: "hud", range: 0.5...5)
+                    .settingsAnchor("sound.duration")
             } footer: {
                 Text("Bar style, colour and timing also apply to brightness.")
             }
@@ -1727,8 +1888,11 @@ private struct DisplayPage: View {
         Form {
             Section {
                 Toggle("Show brightness in the island", isOn: settings.activity("brightness"))
+                    .settingsAnchor("display.show")
                 Toggle("Show percentage", isOn: $settings.config.hudShowsPercent)
+                    .settingsAnchor("display.percent")
                 DurationRow(group: "hud", range: 0.5...5)
+                    .settingsAnchor("display.duration")
             } footer: {
                 Text("Bar style and colour are set on the Sound page. Percentage and timing are shared with volume.")
             }
@@ -1745,14 +1909,23 @@ private struct NowPlayingSettingsPage: View {
         Form {
             Section {
                 Toggle("Show what's playing", isOn: settings.activity("nowPlaying"))
+                    .settingsAnchor("np.show")
                 Picker("Extra button", selection: $settings.config.notchLeftControl) {
                     Text("Like").tag("like"); Text("Shuffle").tag("shuffle"); Text("Repeat").tag("repeat"); Text("None").tag("none")
                 }
+                .settingsAnchor("np.extraButton")
                 Toggle("Peek on song change", isOn: $settings.config.songChangePeek)
-                if settings.config.songChangePeek { DurationRow(group: "songChange", range: 1...6) }
+                    .settingsAnchor("np.peek")
+                if settings.config.songChangePeek {
+                    DurationRow(group: "songChange", range: 1...6)
+                        .settingsAnchor("np.peekDuration")
+                }
                 Toggle("Clean up song titles", isOn: $settings.config.cleanSongTitles)
+                    .settingsAnchor("np.cleanTitles")
                 Toggle("Click song to open app", isOn: $settings.config.openSourceOnTap)
+                    .settingsAnchor("np.openApp")
                 Toggle("Hide when app is in front", isOn: $settings.config.notchHideWhenSourceActive)
+                    .settingsAnchor("np.hideFront")
             } header: {
                 Text("Now Playing")
             } footer: {
@@ -1760,13 +1933,16 @@ private struct NowPlayingSettingsPage: View {
             }
             Section {
                 Toggle("Swipe to skip", isOn: $settings.config.swipeToSkip)
+                    .settingsAnchor("np.swipe")
                 if settings.config.swipeToSkip {
                     Picker("Swipe direction", selection: $settings.config.swipeSkipReversed) {
                         Text("Swipe left = next").tag(false)
                         Text("Swipe left = previous").tag(true)
                     }
+                    .settingsAnchor("np.swipeDirection")
                 }
                 Toggle("Jiggle on skip", isOn: $settings.config.skipJiggle)
+                    .settingsAnchor("np.jiggle")
                 if settings.config.skipJiggle {
                     LabeledContent("Jiggle strength") {
                         HStack {
@@ -1774,6 +1950,7 @@ private struct NowPlayingSettingsPage: View {
                             Button("Try") { NotchModel.shared.jiggle(1) }
                         }
                     }
+                    .settingsAnchor("np.jiggleAmount")
                 }
             } header: {
                 Text("Gestures")
@@ -1785,10 +1962,14 @@ private struct NowPlayingSettingsPage: View {
                     Text("Monochrome").tag("monochrome"); Text("Coloured").tag("colored"); Text("Gradient").tag("gradient")
                 }
                 .pickerStyle(.segmented)
+                .settingsAnchor("np.waveformColor")
                 Toggle("Waveform moves with music", isOn: $settings.config.waveformReactsToAudio)
                     .disabled(!AudioLevels.isSupported)
+                    .settingsAnchor("np.waveformLive")
                 Toggle("Flip album art on change", isOn: $settings.config.artworkFlip)
+                    .settingsAnchor("np.flip")
                 Toggle("Show app icon on artwork", isOn: $settings.config.showSourceBadge)
+                    .settingsAnchor("np.badge")
             } header: {
                 Text("Look")
             } footer: {
@@ -1796,6 +1977,7 @@ private struct NowPlayingSettingsPage: View {
             }
             Section {
                 Toggle("Show what I'm watching", isOn: $settings.config.watchingEnabled)
+                    .settingsAnchor("np.watching")
             } header: {
                 Text("Watching")
             } footer: {
@@ -1826,6 +2008,7 @@ private struct NowPlayingSettingsPage: View {
                     Text(media.usingHelper ? "Any app" : "Music and Spotify only")
                         .foregroundStyle(media.usingHelper ? .green : .orange)
                 }
+                .settingsAnchor("np.source")
                 if let info = media.info {
                     LabeledContent("Playing") {
                         Text("\(info.displayTitle) — \(info.artist)")
@@ -1845,11 +2028,14 @@ private struct CalendarSettingsPage: View {
         Form {
             Section {
                 Toggle("Peek at upcoming events", isOn: $settings.config.calendarPeek)
+                    .settingsAnchor("calendar.peek")
                 if settings.config.calendarPeek {
                     Picker("Show before", selection: $settings.config.calendarPeekMinutes) {
                         ForEach([1, 2, 5, 10, 15, 20, 30], id: \.self) { Text("\($0) min").tag($0) }
                     }
+                    .settingsAnchor("calendar.before")
                     DurationRow(group: "calendar", range: 2...15)
+                        .settingsAnchor("calendar.duration")
                 }
                 Toggle("Show Calendar page", isOn: Binding(
                     get: { settings.config.notchPages.contains("calendar") },
@@ -1858,6 +2044,7 @@ private struct CalendarSettingsPage: View {
                         if on { settings.config.notchPages.append("calendar") }
                     }
                 ))
+                .settingsAnchor("calendar.page")
             } footer: {
                 Text("Adds a Calendar page to the open island.")
             }
@@ -1872,29 +2059,36 @@ private struct TimingPage: View {
         Form {
             Section {
                 TimingRow(title: "Charging and battery", group: "battery")
+                    .settingsAnchor("timing.battery")
                 TimingRow(title: "Devices connecting", group: "devices")
+                    .settingsAnchor("timing.devices")
                 TimingRow(title: "Focus", group: "focus", range: 1...6)
+                    .settingsAnchor("timing.focus")
                 TimingRow(title: "Volume and brightness", group: "hud", range: 0.5...5)
+                    .settingsAnchor("timing.hud")
                 TimingRow(title: "Song change", group: "songChange", range: 1...6)
+                    .settingsAnchor("timing.songChange")
                 TimingRow(title: "Calendar event", group: "calendar", range: 2...15)
+                    .settingsAnchor("timing.calendar")
                 TimingRow(title: "Unlock", group: "unlock", range: 0.5...5)
-                LabeledContent("Notifications") {
-                    HStack {
-                        Slider(value: $settings.config.notificationSeconds, in: 2...12, step: 0.5)
-                        Text(String(format: "%.1f s", settings.config.notificationSeconds)).monospacedDigit().frame(width: 46, alignment: .trailing)
-                    }
-                }
+                    .settingsAnchor("timing.unlock")
+                SliderRow(title: "Notifications", value: $settings.config.notificationSeconds, range: 2...12, step: 0.5, format: SliderRow.seconds1)
+                    .settingsAnchor("timing.notifications")
             } header: {
                 Text("Show for")
+            } footer: {
+                Text("How long each alert stays in the island.")
             }
             Section("Time") {
                 Toggle("24-hour time", isOn: $settings.config.use24Hour)
+                    .settingsAnchor("timing.24h")
             }
             Section {
                 Button("Reset all timings") {
                     settings.config.activityDurations = [:]
                     settings.config.notificationSeconds = 5
                 }
+                .settingsAnchor("timing.reset")
             }
         }
         .formStyle(.grouped)
@@ -1907,13 +2101,7 @@ private struct TimingRow: View {
     var range: ClosedRange<Double> = 1...10
     @EnvironmentObject private var settings: AppSettings
     var body: some View {
-        let binding = settings.duration(group)
-        LabeledContent(title) {
-            HStack {
-                Slider(value: binding, in: range, step: 0.5)
-                Text(String(format: "%.1f s", binding.wrappedValue)).monospacedDigit().frame(width: 46, alignment: .trailing)
-            }
-        }
+        SliderRow(title: title, value: settings.duration(group), range: range, step: 0.5, format: SliderRow.seconds1)
     }
 }
 
@@ -1957,11 +2145,13 @@ private struct UpdatesSection: View {
                 EmptyView()
             }
             Toggle("Check for updates automatically", isOn: $settings.config.autoCheckUpdates)
+                .settingsAnchor("general.autoUpdate")
             HStack {
                 Button("Check Now") { updater.check() }
                     .disabled(updater.state == .checking || updater.state == .downloading || updater.state == .installing)
                 Button("What's New…") { WhatsNewController.shared.show() }
             }
+            .settingsAnchor("general.checkNow")
         }
     }
 }

@@ -12,41 +12,60 @@ struct NotchRootView: View {
     @ObservedObject private var timer = NotchTimer.shared
     @ObservedObject private var store = WidgetStore.shared
     @ObservedObject private var watching = WatchingDetector.shared
+    @ObservedObject private var link = NotchLinkManager.shared
+    /// Shared by the closed and the open island, so the album art morphs between them.
+    @Namespace private var island
 
     var body: some View {
         let size = controller.islandSize()
         let geometry = controller.geometry
+        let k = controller.scale
         let content = NotchContent.current(model: model)
         // Music/video that just ended keeps its wings on screen while they retract into the notch.
         let ghost = controller.retractingContent(for: content)
+        // Size, both corner radii and the content padding are pure functions of the state, changed in
+        // one transaction, so ONE spring (open / close / activity) moves the whole silhouette.
+        let corners = IslandCorners.radii(expanded: model.expanded, peek: isPeek(content), scale: k)
+        let shape = NotchShape(bottomRadius: corners.bottom, flare: corners.flare)
+        let compact: NotchContent? = model.expanded || isPeek(content) ? nil : ghost ?? (content != .idle ? content : nil)
+        let art = artworkPlacement(content: content, compact: compact, scale: k)
         VStack(spacing: 0) {
             ZStack(alignment: .top) {
-                NotchShape(bottomRadius: model.expanded ? 35 * controller.scale : 12 * controller.scale,
-                           flare: model.expanded ? 19 * controller.scale : 6 * controller.scale)
+                shape
                     .fill(Color.black)
-                    .overlay(
-                        NotchShape(bottomRadius: model.expanded ? 35 * controller.scale : 12 * controller.scale, flare: model.expanded ? 19 * controller.scale : 6 * controller.scale)
-                            .stroke(Color.white.opacity(settings.config.contrastOutline ? 0.18 : 0), lineWidth: 1)
-                    )
-                    .shadow(color: .black.opacity(model.expanded ? 0.35 : 0), radius: 12, y: 6)
+                    .overlay(shape.stroke(Color.white.opacity(settings.config.contrastOutline ? 0.18 : 0), lineWidth: 1))
+                // One artwork for both states: it follows whichever slot is on screen (the closed
+                // wing's thumbnail or the open player's), so opening morphs the thumbnail into place
+                // and closing shrinks it back, carried by the same spring as the shell.
+                if let art {
+                    FlippingArtwork(size: art.size, radius: art.radius)
+                        .scaleEffect(art.pausedScale * (ghost == nil ? 1 : 0.6))
+                        .animation(.spring(response: 0.3, dampingFraction: 0.82), value: media.info?.isPlaying)
+                        .matchedGeometryEffect(id: IslandArtwork.id, in: island, properties: .position, anchor: .center, isSource: false)
+                        .opacity(ghost == nil ? 1 : 0)
+                        .allowsHitTesting(false)
+                        .transition(.opacity.animation(.easeInOut(duration: 0.18)))
+                }
                 if model.expanded {
                     // Laid out at the 37.5 pt-notch size, then scaled to this Mac's notch.
-                    ExpandedNotch(notchHeight: geometry.height / controller.scale, notchWidth: geometry.width / controller.scale)
-                        .frame(width: size.width / controller.scale, height: size.height / controller.scale)
-                        .scaleEffect(controller.scale, anchor: .top)
+                    ExpandedNotch(notchHeight: geometry.height / k, notchWidth: geometry.width / k)
+                        .frame(width: size.width / k, height: size.height / k)
+                        .scaleEffect(k, anchor: .top)
                         .frame(width: size.width, height: size.height, alignment: .top)
+                        // Shell first, content second: it resolves out of a blur just after the
+                        // island starts growing, and is gone before it has finished collapsing.
                         .transition(.asymmetric(
-                            insertion: .modifier(active: SoftAppear(progress: 0, scale: 0.86, blur: 10), identity: SoftAppear(progress: 1, scale: 0.86, blur: 10))
-                                .animation(.spring(response: 0.3, dampingFraction: 0.8)),
-                            removal: .modifier(active: SoftAppear(progress: 0, scale: 0.95, blur: 8), identity: SoftAppear(progress: 1, scale: 0.95, blur: 8))
-                                .animation(.easeIn(duration: 0.06))))
+                            insertion: .modifier(active: SoftAppear(progress: 0, scale: 0.97), identity: SoftAppear(progress: 1, scale: 0.97))
+                                .animation(IslandMotion.contentIn),
+                            removal: .modifier(active: SoftAppear(progress: 0, scale: 0.98), identity: SoftAppear(progress: 1, scale: 0.98))
+                                .animation(IslandMotion.contentOut)))
                 } else if case .transient(.songChange(let title, let artist)) = content {
                     SongPeek(title: title, artist: artist, notchHeight: geometry.height)
                         .transition(.opacity.animation(.easeOut(duration: 0.2).delay(0.08)))
                 } else if case .transient(.notification(let note)) = content {
                     NotificationBanner(note: note, notchHeight: geometry.height)
                         .transition(.opacity.animation(.easeInOut(duration: 0.18)))
-                } else if let shown = ghost ?? (content != .idle ? content : nil) {
+                } else if let shown = compact {
                     // Same view identity while retracting (no removal snap): the wings fade and
                     // shrink toward the notch as the island eases back to the bare notch.
                     CompactActivity(content: shown, notchWidth: geometry.width, height: geometry.height)
@@ -54,15 +73,19 @@ struct NotchRootView: View {
                         .scaleEffect(ghost == nil ? 1 : 0.6)
                         .id(contentKey(shown))
                         .transition(.asymmetric(
-                            // Wait until a collapsing card has shrunk, so the two never overlap.
-                            insertion: .modifier(active: SoftAppear(progress: 0, scale: 0.6), identity: SoftAppear(progress: 1, scale: 0.6))
-                                .animation(.spring(response: 0.3, dampingFraction: 0.82).delay(controller.justCollapsed ? 0.22 : 0.12)),
-                            removal: .opacity.animation(.easeIn(duration: 0.1))))
+                            // Arrives from just under full size (no pop), after a collapsing panel has
+                            // cleared; leaves smaller and faster so it clears the stage. (Music arrives
+                            // unscaled: its artwork slot must already be where the shared art lands.)
+                            insertion: .modifier(active: SoftAppear(progress: 0, scale: shown == .nowPlaying ? 1 : 0.965),
+                                                 identity: SoftAppear(progress: 1, scale: shown == .nowPlaying ? 1 : 0.965))
+                                .animation(IslandMotion.compactIn(afterCollapse: controller.justCollapsed)),
+                            removal: .modifier(active: SoftAppear(progress: 0, scale: 0.92), identity: SoftAppear(progress: 1, scale: 0.92))
+                                .animation(IslandMotion.compactOut)))
                 }
             }
+            .environment(\.islandNamespace, island)
             .frame(width: size.width, height: size.height)
-            .clipShape(NotchShape(bottomRadius: (model.expanded ? 35 : (isPeek(content) ? 28 : 12)) * controller.scale,
-                                  flare: (model.expanded ? 19 : (isPeek(content) ? 12 : 6)) * controller.scale))
+            .clipShape(shape)
             .compositingGroup()
             // Skip jiggle: the whole island lurches and stretches a little, then wobbles back.
             .scaleEffect(x: 1 + abs(model.nudge) / 150, y: 1 - abs(model.nudge) / 420, anchor: .top)
@@ -105,6 +128,21 @@ struct NotchRootView: View {
         .frame(width: NotchController.panelSize.width, height: NotchController.panelSize.height, alignment: .top)
         .preferredColorScheme(.dark)
         .ignoresSafeArea()
+    }
+
+    /// Where the shared album art sits: the open player's slot (Now Playing page) or the closed
+    /// music wing's / song peek's thumbnail. Nil when none of them is on screen.
+    private func artworkPlacement(content: NotchContent, compact: NotchContent?, scale k: CGFloat) -> IslandArtwork? {
+        if model.expanded {
+            guard model.page == .nowPlaying, link.offer == nil else { return nil }
+            let paused = media.info.map { !$0.isPlaying } ?? false
+            return IslandArtwork(size: IslandArtwork.openSize * k, radius: IslandArtwork.openRadius * k,
+                                 pausedScale: paused ? IslandArtwork.pausedScale : 1)
+        }
+        let songPeek: Bool
+        if case .transient(.songChange) = content { songPeek = true } else { songPeek = false }
+        guard compact == .nowPlaying || songPeek else { return nil }
+        return IslandArtwork(size: IslandArtwork.closedSize, radius: IslandArtwork.closedRadius, pausedScale: 1)
     }
 
     /// Identity of the collapsed content, so a new activity animates in instead of morphing text.
@@ -284,6 +322,50 @@ final class WaveEnergy: ObservableObject {
     }
 }
 
+/// The album art shared by the closed and open island (drawn once by NotchRootView).
+struct IslandArtwork: Equatable {
+    static let id = "albumArt"
+    static let closedSize: CGFloat = 20
+    static let closedRadius: CGFloat = 5
+    /// In the open player (before scaling to this Mac's notch).
+    static let openSize: CGFloat = 56
+    static let openRadius: CGFloat = 10
+    /// Paused art sits back a little in the open player.
+    static let pausedScale: CGFloat = 0.857
+
+    var size: CGFloat
+    var radius: CGFloat
+    var pausedScale: CGFloat
+}
+
+private struct IslandNamespaceKey: EnvironmentKey { static let defaultValue: Namespace.ID? = nil }
+
+extension EnvironmentValues {
+    /// The island's matched-geometry namespace (nil outside the island).
+    var islandNamespace: Namespace.ID? {
+        get { self[IslandNamespaceKey.self] }
+        set { self[IslandNamespaceKey.self] = newValue }
+    }
+}
+
+/// Where the album art goes in a layout. Inside the island it only reserves the space and marks the
+/// position (the root draws the one shared artwork there); elsewhere it draws the art itself.
+struct ArtworkSlot: View {
+    let size: CGFloat
+    let radius: CGFloat
+    @Environment(\.islandNamespace) private var namespace
+
+    var body: some View {
+        if let namespace {
+            Color.clear
+                .frame(width: size, height: size)
+                .matchedGeometryEffect(id: IslandArtwork.id, in: namespace, properties: .position, anchor: .center, isSource: true)
+        } else {
+            FlippingArtwork(size: size, radius: radius)
+        }
+    }
+}
+
 /// Album art that flips (3D) when the track changes.
 struct FlippingArtwork: View {
     let size: CGFloat
@@ -385,6 +467,13 @@ enum FocusLabel {
         return min(maxNameWidth, ceil(w) + 1)
     }
 
+    /// The outline variant of a filled symbol ("moon.fill" → "moon"), if the system has one.
+    static func offSymbol(_ symbol: String) -> String {
+        guard symbol.hasSuffix(".fill") else { return symbol }
+        let outline = String(symbol.dropLast(5))
+        return NSImage(systemSymbolName: outline, accessibilityDescription: nil) == nil ? symbol : outline
+    }
+
     /// Focus's own tint names ("systemIndigoColor", …) as SwiftUI colours.
     static func tint(_ name: String) -> Color {
         switch name {
@@ -457,7 +546,7 @@ private struct CompactActivity: View {
     @ViewBuilder private var left: some View {
         switch content {
         case .nowPlaying:
-            FlippingArtwork(size: 20, radius: 5)
+            ArtworkSlot(size: IslandArtwork.closedSize, radius: IslandArtwork.closedRadius)
         case .watching:
             // Just the service's mark; the title shows when the island opens.
             WatchingMark(service: watching.service)
@@ -513,7 +602,8 @@ private struct CompactActivity: View {
         case .transient(.focus(let on, let mode)):
             // Like the volume pop-up: the Focus's symbol and name here, "On"/"Off" on the right.
             HStack(spacing: 6) {
-                Image(systemName: mode.symbol)
+                // Turning off shows the outline version of the symbol (when there is one), dimmed.
+                Image(systemName: on ? mode.symbol : FocusLabel.offSymbol(mode.symbol))
                     .font(.system(size: 13, weight: .semibold))
                     .foregroundStyle(on ? FocusLabel.tint(mode.tint) : .white.opacity(0.55))
                     .modifier(AppearBounce(enabled: on))
@@ -561,7 +651,7 @@ private struct CompactActivity: View {
             if case .device(let name, _, let level) = model.transient {
                 HStack(spacing: 6) {
                     Text(name).lineLimit(1).truncationMode(.tail).font(.system(size: 11, weight: .medium, design: .rounded))
-                        .foregroundStyle(.white.opacity(0.7)).frame(maxWidth: 96)
+                        .foregroundStyle(.white.opacity(0.7)).frame(maxWidth: Wing.nameCap)
                     if let level { MiniRing(level: level).frame(width: 17, height: 17) }
                 }
             }
@@ -589,14 +679,14 @@ private struct CompactActivity: View {
         case .transient(.accessoryBattery(let name, _, let level)):
             HStack(spacing: 6) {
                 Text(name).lineLimit(1).truncationMode(.tail).font(.system(size: 11, weight: .medium, design: .rounded))
-                    .foregroundStyle(.white.opacity(0.7)).frame(maxWidth: 104, alignment: .trailing)
+                    .foregroundStyle(.white.opacity(0.7)).frame(maxWidth: Wing.nameCap, alignment: .trailing)
                 Text("\(level)%").monospacedDigit().foregroundStyle(level <= 10 ? .red : .orange).lineLimit(1).fixedSize()
             }
         case .transient(.screenshot):
             Text("Added to Shelf").foregroundStyle(.white.opacity(0.85)).lineLimit(1).fixedSize()
         case .transient(.event(let title, let minutes, _)):
             HStack(spacing: 4) {
-                Text(title).lineLimit(1).truncationMode(.tail).frame(maxWidth: 70, alignment: .trailing)
+                Text(title).lineLimit(1).truncationMode(.tail).frame(maxWidth: Wing.titleCap, alignment: .trailing)
                 Text(minutes <= 0 ? "now" : "\(minutes)m").foregroundStyle(.white.opacity(0.6)).monospacedDigit().fixedSize()
             }
         case .transient(.lowPower(let on)):
@@ -683,9 +773,7 @@ private struct NowPlayingPage: View {
                 HStack(alignment: .center, spacing: 16.5) {
                     // Art + title: click to open the app that's playing.
                     HStack(alignment: .center, spacing: 16.5) {
-                        FlippingArtwork(size: 56, radius: 10)
-                            .scaleEffect(info.isPlaying ? 1 : 0.857)
-                            .animation(.spring(response: 0.3, dampingFraction: 0.7), value: info.isPlaying)
+                        ArtworkSlot(size: IslandArtwork.openSize, radius: IslandArtwork.openRadius)
                             .overlay(alignment: .bottomTrailing) {
                                 if settings.config.showSourceBadge, let icon = info.appIcon {
                                     Image(nsImage: icon).resizable().frame(width: 18, height: 18)
@@ -785,7 +873,7 @@ private struct NowPlayingPage: View {
             }
         } else {
             HStack(spacing: 14) {
-                FlippingArtwork(size: 56, radius: 11)
+                ArtworkSlot(size: IslandArtwork.openSize, radius: IslandArtwork.openRadius)
                 VStack(alignment: .leading, spacing: 3) {
                     Text("Nothing playing").font(.system(size: 14, weight: .semibold, design: .rounded))
                     Text("Spotify, Music, YouTube Music or any app").font(.system(size: 12, design: .rounded))
@@ -1134,10 +1222,13 @@ private struct SoftAppear: ViewModifier {
     var scale: CGFloat = 0.9
     var blur: CGFloat = 0
     func body(content: Content) -> some View {
-        content
+        // Blur only where asked for, and only while it's non-zero: a blur filter on the large
+        // expanded view is expensive enough to make the animation stutter.
+        let r = blur * (1 - progress)
+        let shown = content
             .opacity(Double(progress))
             .scaleEffect(scale + (1 - scale) * progress, anchor: .top)
-            .blur(radius: blur * (1 - progress))
+        if r > 0.01 { shown.blur(radius: r) } else { shown }
     }
 }
 
@@ -1329,7 +1420,7 @@ private struct SongPeek: View {
     var body: some View {
         VStack(spacing: 0) {
             HStack {
-                FlippingArtwork(size: 20, radius: 5)
+                ArtworkSlot(size: IslandArtwork.closedSize, radius: IslandArtwork.closedRadius)
                 Spacer()
                 WaveformBars(color: media.artworkColor, playing: true, count: 5, maxHeight: 12, barWidth: 2.5, gap: 1)
             }

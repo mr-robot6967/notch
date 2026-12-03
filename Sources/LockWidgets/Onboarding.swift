@@ -4,9 +4,10 @@ import Combine
 import CoreLocation
 import EventKit
 import SwiftUI
+import LockWidgetsCore
 
-/// First-launch welcome: a greeting animation, then which features to turn on, then the
-/// permissions those features need. Shown once (Settings › General › Show Welcome again).
+/// First-launch welcome: a greeting animation, a starting preset, then which features to turn on,
+/// then the permissions those features need. Shown once (Settings › General › Show Welcome again).
 @MainActor
 final class OnboardingController {
     static let shared = OnboardingController()
@@ -67,6 +68,10 @@ private final class OnboardingState: ObservableObject {
     /// Fades the island out once it is back at the notch's exact size (invisible over the real notch).
     @Published var islandOpacity: Double = 1
     @Published var step = 0
+    /// The preset picked on the Presets step, and the switches from before any preset was tried
+    /// (each preset is applied to these, so trying several never stacks them up).
+    @Published var preset: SettingsPreset = .custom
+    var presetBase: FeatureToggles?
     /// Set up Spotify likes & devices (adds the Spotify step).
     @Published var wantsSpotify = !AppSettings.shared.config.spotifyClientID.isEmpty
     @Published var spotifyDraft = AppSettings.shared.config.spotifyClientID
@@ -187,9 +192,10 @@ private struct OnboardingView: View {
         ZStack {
             switch state.step {
             case 0: hello.transition(.opacity.combined(with: .scale(scale: 0.96)))
-            case 1: features.transition(.push(from: .trailing))
-            case 2: permissions.transition(.push(from: .trailing))
-            case 3: spotifyStep.transition(.push(from: .trailing))
+            case 1: presets.transition(.push(from: .trailing))
+            case 2: features.transition(.push(from: .trailing))
+            case 3: permissions.transition(.push(from: .trailing))
+            case 4: spotifyStep.transition(.push(from: .trailing))
             default: done.transition(.push(from: .trailing))
             }
         }
@@ -256,12 +262,39 @@ private struct OnboardingView: View {
         show(0)
     }
 
+    // MARK: Presets
+
+    private var presets: some View {
+        StepLayout(symbol: "wand.and.stars", title: "Pick a starting point",
+                   subtitle: "Fine-tune it next, or any time in Settings.",
+                   back: { state.step = 0 }, next: { state.step = 2 }) {
+            LazyVGrid(columns: [GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10)], spacing: 10) {
+                ForEach(SettingsPreset.allCases) { preset in
+                    PresetCard(preset: preset, selected: state.preset == preset) { choose(preset) }
+                }
+            }
+        }
+        .onAppear {
+            guard state.presetBase == nil else { return }
+            let current = settings.config.features
+            state.presetBase = current
+            state.preset = SettingsPreset.matching(current)
+        }
+    }
+
+    private func choose(_ preset: SettingsPreset) {
+        guard let base = state.presetBase else { return }
+        withAnimation(.spring(response: 0.3, dampingFraction: 0.85)) { state.preset = preset }
+        settings.config.features = preset.apply(to: base)
+        Haptics.play(.alignment)
+    }
+
     // MARK: Features
 
     private var features: some View {
         StepLayout(symbol: "sparkles", title: "Choose your features",
                    subtitle: "You can change these any time in Settings.",
-                   back: { state.step = 0 }, next: { state.step = 2 }) {
+                   back: { state.step = 1 }, next: { state.step = 3 }) {
             GroupedList {
                 FeatureRow(symbol: "capsule.tophalf.filled", color: Color(white: 0.25), title: "Island",
                            detail: "Music, activities and controls at the notch", isOn: $settings.config.notchEnabled)
@@ -285,7 +318,7 @@ private struct OnboardingView: View {
         let rows = permissionRows(settings.config)
         return StepLayout(symbol: "hand.raised.fill", title: "Permissions",
                           subtitle: "Only what your features need. Nothing leaves your Mac.",
-                          back: { state.step = 1 }, next: { state.step = state.wantsSpotify ? 3 : 4 }) {
+                          back: { state.step = 2 }, next: { state.step = state.wantsSpotify ? 4 : 5 }) {
             if rows.isEmpty {
                 Text("Nothing to allow for the features you chose.")
                     .font(.system(size: 13)).foregroundStyle(.secondary).frame(maxWidth: .infinity).padding(.top, 20)
@@ -349,11 +382,11 @@ private struct OnboardingView: View {
     private var spotifyStep: some View {
         StepLayout(symbol: "heart.fill", title: "Connect Spotify",
                    subtitle: "Uses your own free Spotify app, so it never runs into anyone else's limits.",
-                   back: { state.step = 2 }, next: {
+                   back: { state.step = 3 }, next: {
                        // Keep a typed Client ID even if Connect wasn't pressed.
                        let id = state.spotifyDraft.trimmingCharacters(in: .whitespacesAndNewlines)
                        if !id.isEmpty { settings.config.spotifyClientID = id }
-                       state.step = 4
+                       state.step = 5
                    }) {
             SpotifySetupCard(draft: $state.spotifyDraft)
         }
@@ -464,6 +497,49 @@ private struct FeatureRow: View {
             .padding(.horizontal, 12).padding(.vertical, 9)
             if !last { RowDivider() }
         }
+    }
+}
+
+private struct PresetCard: View {
+    let preset: SettingsPreset
+    let selected: Bool
+    let action: () -> Void
+
+    private var color: Color {
+        switch preset {
+        case .minimal: return Color(white: 0.35)
+        case .musicLover: return .pink
+        case .everything: return .blue
+        case .custom: return .orange
+        }
+    }
+
+    var body: some View {
+        Button(action: action) {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack {
+                    IconTile(symbol: preset.symbol, color: color)
+                    Spacer()
+                    Image(systemName: selected ? "checkmark.circle.fill" : "circle")
+                        .font(.system(size: 16))
+                        .symbolRenderingMode(.palette)
+                        .foregroundStyle(selected ? Color.white : Color.secondary, selected ? Color.accentColor : Color.clear)
+                }
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(preset.title).font(.system(size: 13, weight: .semibold))
+                    Text(preset.detail).font(.system(size: 11)).foregroundStyle(.secondary)
+                        .lineLimit(2, reservesSpace: true)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            .padding(12)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .fill(selected ? Color.accentColor.opacity(0.22) : Color.white.opacity(0.07)))
+            .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(selected ? .isSelected : [])
     }
 }
 

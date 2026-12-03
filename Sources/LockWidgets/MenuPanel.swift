@@ -41,6 +41,11 @@ enum MenuPanelTab: String, CaseIterable, Identifiable {
         case .about: return "general"
         }
     }
+
+    /// The Settings row the gear points at, when the page holds more than this tab (search index id).
+    var settingsEntry: String? {
+        self == .shelf ? "notch.page.shelf" : nil
+    }
 }
 
 @MainActor
@@ -331,8 +336,15 @@ struct MenuPanelView: View {
             Spacer()
             Button {
                 let page = model.tab.settingsPage
+                let entry = model.tab.settingsEntry
                 model.dismiss()
                 AppActions.shared.openSettingsPage(page)
+                if let entry {
+                    // After the window has laid out, so the scroll request isn't missed.
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
+                        MainActor.assumeIsolated { SettingsNavigation.shared.reveal(entryID: entry) }
+                    }
+                }
             } label: {
                 Image(systemName: "gearshape")
                     .font(.system(size: 12))

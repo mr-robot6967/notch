@@ -502,6 +502,69 @@ final class AppSettings: ObservableObject {
     }
 }
 
+// MARK: - JSON view of the config (backup, page reset, presets)
+
+extension Config {
+    /// The config as a JSON object, keyed by property name.
+    var jsonObject: [String: Any] {
+        guard let data = try? JSONEncoder().encode(self),
+              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return [:] }
+        return object
+    }
+
+    /// A config rebuilt from a JSON object (per-key fallback to defaults, like loading from disk).
+    static func from(jsonObject: [String: Any]) -> Config? {
+        guard let data = try? JSONSerialization.data(withJSONObject: jsonObject) else { return nil }
+        return Config.load(from: data)
+    }
+
+    /// Every stored property name, including optionals that encode to nothing while nil.
+    static let knownKeys: Set<String> = Set(Mirror(reflecting: Config()).children.compactMap(\.label))
+
+    /// The switches the welcome's presets set.
+    var features: FeatureToggles {
+        get {
+            FeatureToggles(island: notchEnabled, nowPlaying: !disabledActivities.contains("nowPlaying"),
+                           songPeek: songChangePeek, watching: watchingEnabled, liveWaveform: waveformReactsToAudio,
+                           systemHUD: replaceSystemHUD, notifications: mirrorNotifications, calendarPeek: calendarPeek,
+                           lowPower: lowPowerActivity, accessoryAlerts: accessoryBatteryAlerts,
+                           lockScreen: lockScreenWidgets, lockPlayer: lockScreenPlayer, lockPlayerLarge: lockPlayerOpensLarge,
+                           infoStrip: infoStripEnabled, islandPages: notchPages, disabledActivities: disabledActivities)
+        }
+        set {
+            notchEnabled = newValue.island
+            songChangePeek = newValue.songPeek
+            watchingEnabled = newValue.watching
+            waveformReactsToAudio = newValue.liveWaveform
+            replaceSystemHUD = newValue.systemHUD
+            mirrorNotifications = newValue.notifications
+            calendarPeek = newValue.calendarPeek
+            lowPowerActivity = newValue.lowPower
+            accessoryBatteryAlerts = newValue.accessoryAlerts
+            lockScreenWidgets = newValue.lockScreen
+            lockScreenPlayer = newValue.lockPlayer
+            lockPlayerOpensLarge = newValue.lockPlayerLarge
+            infoStripEnabled = newValue.infoStrip
+            notchPages = newValue.islandPages
+            var disabled = newValue.disabledActivities.filter { $0 != "nowPlaying" }
+            if !newValue.nowPlaying { disabled.append("nowPlaying") }
+            disabledActivities = disabled
+        }
+    }
+}
+
+extension AppSettings {
+    /// Puts one Settings tab's options back to their defaults (sign-ins and pairings untouched).
+    func resetTab(_ tab: String) {
+        let keys = SettingsSearchIndex.resetKeys(forTab: tab)
+        guard !keys.isEmpty else { return }
+        var object = SettingsReset.apply(keys: keys, current: config.jsonObject, defaults: Config().jsonObject)
+        // Dropping a placement key must also drop the player's own spot (both belong to "positions").
+        if keys.contains("widgetPlacements") { object["playerPlacement"] = nil }
+        if let fresh = Config.from(jsonObject: object) { config = fresh }
+    }
+}
+
 extension Color {
     init?(hex: String) {
         var s = hex.trimmingCharacters(in: .whitespacesAndNewlines)
