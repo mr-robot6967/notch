@@ -250,7 +250,9 @@ private let base = FeatureToggles(notifications: true, calendarPeek: true, lockP
 @Test func everythingPresetTurnsEverythingOn() {
     let t = SettingsPreset.everything.apply(to: base)
     #expect(t.island && t.nowPlaying && t.notifications && t.calendarPeek && t.lockScreen && t.lockPlayer
-            && t.infoStrip && t.systemHUD && t.liveWaveform && t.watching && t.lowPower && t.accessoryAlerts)
+            && t.systemHUD && t.liveWaveform && t.watching && t.lowPower && t.accessoryAlerts)
+    // The info strip is an alternative to the widget row, so even "Everything" leaves it off.
+    #expect(!t.infoStrip)
     // Existing page order kept, missing pages appended in order.
     #expect(t.islandPages == ["shelf", "nowPlaying", "timer", "notifications", "calendar", "widgets"])
     // Only switches the welcome manages; others (no Settings switch) are left alone.

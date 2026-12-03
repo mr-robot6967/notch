@@ -185,7 +185,8 @@ struct Config: Codable, Equatable {
     var lockScreenAutoSize: Bool = true
     /// Info strip above the lock-screen widgets: gauges or one line of text, items in this order.
     /// New fields: old configs merge over these defaults.
-    var infoStripEnabled: Bool = true
+    var infoStripEnabled: Bool = false
+    var infoStripMigrated: Bool = true
     var infoStripStyle: InfoStripStyle = .text
     var infoStripItems: [InfoStripEntry] = InfoStripEntry.defaults
     /// Gauges and symbols coloured by value (temperature, charge, air quality) vs monochrome.
@@ -344,6 +345,12 @@ struct Config: Codable, Equatable {
             config.hoverMigrated = true
         }
         // A short dwell so brushing past the notch (e.g. heading for the menu bar) doesn't open it.
+        // The info strip shipped switched on by default and doubled up weather and battery with the
+        // widget row; it's opt-in now. Switch it off once for configs that got it automatically.
+        if saved["infoStripMigrated"] == nil {
+            config.infoStripEnabled = false
+            config.infoStripMigrated = true
+        }
         if saved["hoverDwellMigrated"] == nil {
             if config.hoverDelay < 0.15 { config.hoverDelay = 0.15 }
             config.hoverDwellMigrated = true

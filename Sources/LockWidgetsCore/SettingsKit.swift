@@ -327,7 +327,7 @@ public struct FeatureToggles: Equatable, Sendable {
                 liveWaveform: Bool = true, systemHUD: Bool = true, notifications: Bool = false,
                 calendarPeek: Bool = false, lowPower: Bool = true, accessoryAlerts: Bool = true,
                 lockScreen: Bool = true, lockPlayer: Bool = true, lockPlayerLarge: Bool = false,
-                infoStrip: Bool = true, islandPages: [String] = FeatureToggles.allIslandPages,
+                infoStrip: Bool = false, islandPages: [String] = FeatureToggles.allIslandPages,
                 disabledActivities: [String] = []) {
         self.island = island
         self.nowPlaying = nowPlaying
@@ -424,7 +424,7 @@ public enum SettingsPreset: String, CaseIterable, Sendable, Identifiable {
             t.island = true; t.nowPlaying = true; t.songPeek = true
             t.watching = true; t.liveWaveform = true; t.systemHUD = true
             t.notifications = true; t.calendarPeek = true; t.lowPower = true; t.accessoryAlerts = true
-            t.lockScreen = true; t.lockPlayer = true; t.infoStrip = true
+            t.lockScreen = true; t.lockPlayer = true; t.infoStrip = false  // an alternative to the widget row, not an addition: never doubles up
             t.showPages(Set(FeatureToggles.allIslandPages))
             t.enableOnly(Set(FeatureToggles.managedActivities))
         }

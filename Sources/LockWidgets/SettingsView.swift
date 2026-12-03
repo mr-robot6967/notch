@@ -720,7 +720,7 @@ private struct InfoStripSettings: View {
         } header: {
             Text("Info strip")
         } footer: {
-            Text("Weather, batteries, air quality, sunrise and your next event above the widgets. Drag rows or use the arrows to reorder.")
+            Text("A compact alternative to the widget row: weather, batteries, air quality, sunrise and your next event in one line or a row of gauges. Turn off widgets it repeats to avoid doubles. Drag rows to reorder.")
         }
     }
 
