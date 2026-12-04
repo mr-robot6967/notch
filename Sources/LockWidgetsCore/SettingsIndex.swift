@@ -171,6 +171,9 @@ extension SettingsSearchIndex {
 
         E(id: "sound.show", title: "Show volume in the island", keywords: ["volume", "hud", "speaker", "osd"],
           tab: "sound", anchor: "sound.show", configKey: "activity:volume"),
+        E(id: "sound.onlyKeys", title: "Only show volume and brightness when I press the keys",
+          keywords: ["personalized volume", "airpods", "automatic", "background", "volume pop-up", "hud", "quiet"],
+          tab: "sound", anchor: "sound.onlyKeys", configKey: "levelHUDsOnlyForKeys"),
         E(id: "sound.highQuality", title: "Keep headphones in high quality",
           keywords: ["airpods", "microphone", "mic", "audio quality", "voice mode", "bluetooth", "quiet", "volume drops"],
           tab: "sound", anchor: "sound.highQuality", configKey: "keepHeadphonesHighQuality"),
@@ -189,6 +192,9 @@ extension SettingsSearchIndex {
 
         E(id: "display.show", title: "Show brightness in the island", keywords: ["screen", "brightness", "hud", "osd"],
           tab: "display", anchor: "display.show", configKey: "activity:brightness"),
+        E(id: "display.onlyKeys", title: "Only show brightness when I press the keys",
+          keywords: ["auto-brightness", "automatic", "true tone", "ambient", "background", "hud", "quiet"],
+          tab: "display", anchor: "display.onlyKeys", configKey: "levelHUDsOnlyForKeys"),
         E(id: "display.percent", title: "Show brightness percentage", keywords: ["number", "hud"],
           tab: "display", anchor: "display.percent", configKey: "hudShowsPercent"),
         E(id: "display.duration", title: "Brightness duration", keywords: ["show for", "how long", "hud"],

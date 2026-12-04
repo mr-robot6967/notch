@@ -133,6 +133,9 @@ struct Config: Codable, Equatable {
     var notchHaptics: Bool = true
     /// Keep Bluetooth headphones out of their voice mode by using the Mac's microphone instead.
     var keepHeadphonesHighQuality: Bool = true
+    /// Show the volume/brightness pop-ups only after a key press, not for automatic changes
+    /// (AirPods Personalized Volume, Auto-Brightness, True Tone).
+    var levelHUDsOnlyForKeys: Bool = true
     var swipeToSkip: Bool = true
     /// Flip which swipe direction skips forward. Some Macs' trackpads/mice report horizontal scroll
     /// opposite to the natural-scroll normalization, so the user can invert it here. New default-false

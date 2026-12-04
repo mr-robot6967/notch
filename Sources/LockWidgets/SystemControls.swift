@@ -397,6 +397,9 @@ final class BrightnessWatcher {
         // level, so drift accumulated until it crossed the threshold.)
         last = value
         guard now.timeIntervalSince(lastUserChange) > 0.3, now >= ignoreAutomaticUntil else { return }
+        // Auto-Brightness / True Tone / apps: only a brightness key press shows the pop-up.
+        if AppSettings.shared.config.levelHUDsOnlyForKeys,
+           now.timeIntervalSince(MediaKeyTap.lastBrightnessKeyAt) > 1.0 { return }
         // A brightness key (without the key tap) is one discrete step of 1/16 (1/64 with ⌥⇧, ~0.016)
         // arriving after the level was still; automatic changes come as small increments in quick
         // succession. Fine ⌥⇧ steps are below this threshold and so only show through the key tap.
@@ -425,6 +428,7 @@ final class MediaKeyTap {
 
     /// Last volume/mute key press handled by the tap (to tell key changes from automatic ones).
     nonisolated(unsafe) static var lastVolumeKeyAt = Date.distantPast
+    nonisolated(unsafe) static var lastBrightnessKeyAt = Date.distantPast
 
     static func requestTrust() {
         let options = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
@@ -513,6 +517,7 @@ final class MediaKeyTap {
                     MediaKeyTap.lastVolumeKeyAt = Date()
                     AudioDevices.setMuted(!AudioDevices.isMuted())
                 case 2, 3:
+                    MediaKeyTap.lastBrightnessKeyAt = Date()
                     let b = min(1, max(0, (Brightness.get() ?? 0.5) + (code == 2 ? step : -step)))
                     Brightness.set(b)
                     BrightnessWatcher.shared.userChanged(to: b)

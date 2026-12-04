@@ -784,7 +784,20 @@ final class NotchController {
             .store(in: &cancellables)
         ScreenshotWatcher.shared.start()
 
+        // Volume/brightness keys handled by macOS (when Notch isn't replacing its pop-up) are only observed,
+        // never consumed, so the island can tell a key press from an automatic change.
+        NSEvent.addGlobalMonitorForEvents(matching: .systemDefined) { event in
+            guard event.subtype.rawValue == 8 else { return }
+            let code = (event.data1 & 0xFFFF0000) >> 16
+            if code == 0 || code == 1 || code == 7 { MediaKeyTap.lastVolumeKeyAt = Date() }
+            if code == 2 || code == 3 { MediaKeyTap.lastBrightnessKeyAt = Date() }
+        }
+
         volume.onChange = { level, muted in
+            // Automatic changes (AirPods Personalized Volume, apps) happen in the background: only
+            // show the pop-up when the user just pressed a volume key.
+            if AppSettings.shared.config.levelHUDsOnlyForKeys,
+               Date().timeIntervalSince(MediaKeyTap.lastVolumeKeyAt) > 1.0 { return }
             // Not from the keys and a status just appeared (e.g. AirPods connecting): don't cover it.
             // (3 s: AirPods report their own volume a couple of seconds after the "connected" status.)
             if Date().timeIntervalSince(MediaKeyTap.lastVolumeKeyAt) > 0.6, NotchModel.shared.statusIsFresh(3) { return }

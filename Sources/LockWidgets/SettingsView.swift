@@ -1876,6 +1876,8 @@ private struct SoundPage: View {
             Section {
                 Toggle("Show volume in the island", isOn: settings.activity("volume"))
                     .settingsAnchor("sound.show")
+                Toggle("Only when I press the keys", isOn: $settings.config.levelHUDsOnlyForKeys)
+                    .settingsAnchor("sound.onlyKeys")
                 Toggle("Show percentage", isOn: $settings.config.hudShowsPercent)
                     .settingsAnchor("sound.percent")
                 Toggle("Show output device", isOn: $settings.config.hudShowsDevice)
@@ -1891,7 +1893,7 @@ private struct SoundPage: View {
                 DurationRow(group: "hud", range: 0.5...5)
                     .settingsAnchor("sound.duration")
             } footer: {
-                Text("Bar style, colour and timing also apply to brightness.")
+                Text("With \"Only when I press the keys\" on, automatic changes — like AirPods Personalized Volume or Auto-Brightness — happen quietly. Bar style, colour and timing also apply to brightness.")
             }
             HUDReplaceSection()
             Section {
@@ -1914,12 +1916,14 @@ private struct DisplayPage: View {
             Section {
                 Toggle("Show brightness in the island", isOn: settings.activity("brightness"))
                     .settingsAnchor("display.show")
+                Toggle("Only when I press the keys", isOn: $settings.config.levelHUDsOnlyForKeys)
+                    .settingsAnchor("display.onlyKeys")
                 Toggle("Show percentage", isOn: $settings.config.hudShowsPercent)
                     .settingsAnchor("display.percent")
                 DurationRow(group: "hud", range: 0.5...5)
                     .settingsAnchor("display.duration")
             } footer: {
-                Text("Bar style and colour are set on the Sound page. Percentage and timing are shared with volume.")
+                Text("With \"Only when I press the keys\" on, Auto-Brightness and True Tone adjust quietly. Bar style and colour are set on the Sound page; percentage, timing and this switch are shared with volume.")
             }
             HUDReplaceSection()
         }
