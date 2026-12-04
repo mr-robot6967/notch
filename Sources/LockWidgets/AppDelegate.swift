@@ -73,6 +73,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         WatchingDetector.shared.start()
         NotificationMirror.shared.start()
         SpotifyClient.shared.start()
+        HeadphoneQuality.shared.start()
         Extras.shared.start()
         notch = NotchController(settings: settings, store: store)
         NotchLinkManager.shared.start()

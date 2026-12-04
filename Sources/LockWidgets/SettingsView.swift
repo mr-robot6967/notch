@@ -1894,6 +1894,14 @@ private struct SoundPage: View {
                 Text("Bar style, colour and timing also apply to brightness.")
             }
             HUDReplaceSection()
+            Section {
+                Toggle("Keep headphones in high quality", isOn: $settings.config.keepHeadphonesHighQuality)
+                    .settingsAnchor("sound.highQuality")
+            } header: {
+                Text("Headphones")
+            } footer: {
+                Text("Uses the Mac's microphone instead of your AirPods' or headphones' mic, so music never drops to lower-quality voice mode when an app opens the microphone. Turn off to talk through your headphones' mic.")
+            }
         }
         .formStyle(.grouped)
     }

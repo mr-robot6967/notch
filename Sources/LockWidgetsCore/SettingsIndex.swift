@@ -171,6 +171,9 @@ extension SettingsSearchIndex {
 
         E(id: "sound.show", title: "Show volume in the island", keywords: ["volume", "hud", "speaker", "osd"],
           tab: "sound", anchor: "sound.show", configKey: "activity:volume"),
+        E(id: "sound.highQuality", title: "Keep headphones in high quality",
+          keywords: ["airpods", "microphone", "mic", "audio quality", "voice mode", "bluetooth", "quiet", "volume drops"],
+          tab: "sound", anchor: "sound.highQuality", configKey: "keepHeadphonesHighQuality"),
         E(id: "sound.percent", title: "Show volume percentage", keywords: ["number", "hud"],
           tab: "sound", anchor: "sound.percent", configKey: "hudShowsPercent"),
         E(id: "sound.device", title: "Show output device", keywords: ["airpods", "speaker", "output", "headphones"],

@@ -131,6 +131,8 @@ struct Config: Codable, Equatable {
     var notchWidthAdjust: Double = 0
     var notchHeightAdjust: Double = 0
     var notchHaptics: Bool = true
+    /// Keep Bluetooth headphones out of their voice mode by using the Mac's microphone instead.
+    var keepHeadphonesHighQuality: Bool = true
     var swipeToSkip: Bool = true
     /// Flip which swipe direction skips forward. Some Macs' trackpads/mice report horizontal scroll
     /// opposite to the natural-scroll normalization, so the user can invert it here. New default-false
