@@ -1900,7 +1900,7 @@ private struct SoundPage: View {
             } header: {
                 Text("Headphones")
             } footer: {
-                Text("Uses the Mac's microphone instead of your AirPods' or headphones' mic, so music never drops to lower-quality voice mode when an app opens the microphone. Turn off to talk through your headphones' mic.")
+                Text("When AirPods or other headphones connect, the Mac's microphone is used instead of theirs, so music never drops to lower-quality voice mode. You can still choose their mic yourself any time.")
             }
         }
         .formStyle(.grouped)
