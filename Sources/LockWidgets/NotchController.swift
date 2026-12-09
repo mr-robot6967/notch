@@ -7,6 +7,9 @@ import QuickLookThumbnailing
 import SwiftUI
 import UniformTypeIdentifiers
 import LockWidgetsCore
+import os
+
+private let notchLog = Logger(subsystem: "com.k2a.LockWidgets", category: "notch")
 
 // MARK: - State
 
@@ -655,6 +658,15 @@ final class BluetoothConnectMonitor: NSObject {
     @objc private func connected(_ note: IOBluetoothUserNotification, device: IOBluetoothDevice) {
         // The first callbacks list devices that were already connected — ignore those.
         guard Date().timeIntervalSince(startedAt) > 5 else { return }
+        // Only accessories (headphones, speakers, mice, keyboards, controllers, watches). Phones and
+        // computers link up in the background all the time (Handoff, hotspots, apps checking the phone
+        // is nearby), which isn't you connecting something: showing those made the phone look
+        // "connected" over and over.
+        let major = device.deviceClassMajor
+        if major == 0x01 || major == 0x02 || major == 0x03 {   // computer, phone, network access point
+            notchLog.notice("ignored background Bluetooth link from a phone or computer")
+            return
+        }
         let name = device.name ?? "Bluetooth device"
         DispatchQueue.main.async { self.onConnect?(name) }
     }
